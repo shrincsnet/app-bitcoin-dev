@@ -423,6 +423,55 @@ int parse_policy_map_key_info(buffer_t *buffer, policy_map_key_info_t *out, int 
     return 0;
 }
 
+int parse_mr_key_info(buffer_t *buffer, mr_key_info_t *out) {
+    memset(out, 0, sizeof(mr_key_info_t));
+
+    if (consume_character(buffer, '[')) {
+        out->has_key_origin = 1;
+
+        if (!buffer_can_read(buffer, 9)) {  // at least 8 bytes + (closing parenthesis or '\')
+            return -1;
+        }
+        if (0 > buffer_read_hex_hash(buffer, out->master_key_fingerprint, 4)) {
+            return -1;
+        }
+
+        // read all the given derivation steps
+        out->master_key_derivation_len = 0;
+        while (consume_character(buffer, '/')) {
+            if (out->master_key_derivation_len >= MAX_BIP388_XPUB_DERIVATION_STEPS) {
+                return WITH_ERROR(-1, "Too many derivation steps");
+            }
+
+            if (buffer_read_derivation_step(
+                    buffer,
+                    &out->master_key_derivation[out->master_key_derivation_len]) == -1) {
+                return -1;
+            };
+
+            ++out->master_key_derivation_len;
+        }
+
+        // the next character must be ']'
+        if (!consume_character(buffer, ']')) {
+            return WITH_ERROR(-1, "Expected ']'");
+        }
+    }
+
+    // the rest of the buffer is the public key in lowercase hex
+    size_t hex_len = buffer->size - buffer->offset;
+    if (hex_len != 2 * MR_SECP256K1_PUBKEY_SIZE && hex_len != 2 * MR_SHRINCS_PUBKEY_SIZE &&
+        hex_len != 2 * MR_P521_PUBKEY_SIZE) {
+        return WITH_ERROR(-1, "Invalid length of a P2MR public key");
+    }
+    out->key_len = (uint8_t) (hex_len / 2);
+    if (0 > buffer_read_hex_hash(buffer, out->key, out->key_len)) {
+        return WITH_ERROR(-1, "Invalid P2MR public key, expected lowercase hex");
+    }
+
+    return 0;
+}
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcomment"
 // The compiler doesn't like /** inside a block comment, so we disable this warning temporarily.
@@ -2087,6 +2136,219 @@ static int parse_tree(buffer_t *in_buf, buffer_t *out_buf, int version, size_t d
     return 0;
 }
 
+/* Pay-to-Merkle-Root (P2MR) descriptor templates: see the comments in wallet.h.
+ *
+ * mr() descriptor templates are not miniscript and share nothing with the other templates, apart
+ * from the TREE structure; therefore, they are parsed separately from parse_script().
+ */
+
+// Parses a key index "@IDX"
+static int parse_mr_key_index(buffer_t *in_buf, uint16_t *out) {
+    uint32_t k;
+    if (!consume_character(in_buf, '@')) {
+        return WITH_ERROR(-1, "Expected '@'");
+    }
+    if (parse_unsigned_decimal(in_buf, &k) == -1 || k > INT16_MAX) {
+        return WITH_ERROR(-1, "The key index in a placeholder must be at most 32767");
+    }
+    *out = (uint16_t) k;
+    return 0;
+}
+
+// Parses one of: shrincs(@S), hybrid(@S,@P), hybrid(@S,@P,@X), p521(@P), p521(@P,@X)
+static int parse_mr_key(buffer_t *in_buf, policy_node_mr_key_t *out) {
+    char word[sizeof("shrincs")];
+    size_t word_len = read_token(in_buf, word, sizeof(word) - 1);
+    word[word_len] = '\0';
+
+    memset(out, 0, sizeof(policy_node_mr_key_t));
+
+    if (!consume_character(in_buf, '(')) {
+        return WITH_ERROR(-1, "Expected '('");
+    }
+
+    if (strcmp(word, "shrincs") == 0) {
+        out->schemes = MR_SCHEME_SHRINCS;
+        if (0 > parse_mr_key_index(in_buf, &out->key_index_shrincs)) return -1;
+    } else if (strcmp(word, "hybrid") == 0) {
+        out->schemes = MR_SCHEME_SHRINCS | MR_SCHEME_P521;
+        if (0 > parse_mr_key_index(in_buf, &out->key_index_shrincs)) return -1;
+        if (!consume_character(in_buf, ',')) {
+            return WITH_ERROR(-1, "Expected ','");
+        }
+        if (0 > parse_mr_key_index(in_buf, &out->key_index_p521)) return -1;
+        if (consume_character(in_buf, ',')) {
+            out->schemes |= MR_SCHEME_SECP256K1;
+            if (0 > parse_mr_key_index(in_buf, &out->key_index_secp256k1)) return -1;
+        }
+    } else if (strcmp(word, "p521") == 0) {
+        out->schemes = MR_SCHEME_P521;
+        if (0 > parse_mr_key_index(in_buf, &out->key_index_p521)) return -1;
+        if (consume_character(in_buf, ',')) {
+            out->schemes |= MR_SCHEME_SECP256K1;
+            if (0 > parse_mr_key_index(in_buf, &out->key_index_secp256k1)) return -1;
+        }
+    } else {
+        return WITH_ERROR(-1, "Unknown P2MR key expression");
+    }
+
+    if (!consume_character(in_buf, ')')) {
+        return WITH_ERROR(-1, "Expected ')'");
+    }
+    return 0;
+}
+
+// Parses pk_mr(MRKEY) or multi_mr(k,MRKEY,...,MRKEY)
+__attribute__((noinline)) static int parse_mr_leaf(buffer_t *in_buf, buffer_t *out_buf) {
+    policy_node_mr_leaf_t *node =
+        (policy_node_mr_leaf_t *) buffer_alloc(out_buf, sizeof(policy_node_mr_leaf_t), true);
+    if (node == NULL) {
+        return WITH_ERROR(-1, "Out of memory");
+    }
+    memset(node, 0, sizeof(policy_node_mr_leaf_t));
+
+    char word[sizeof("multi_mr")];
+    size_t word_len = read_token(in_buf, word, sizeof(word) - 1);
+    word[word_len] = '\0';
+
+    if (!consume_character(in_buf, '(')) {
+        return WITH_ERROR(-1, "Expected '('");
+    }
+
+    policy_node_mr_key_t keys[MAX_KEYS_PER_MULTI_MR];
+    uint16_t n = 0;
+
+    if (strcmp(word, "pk_mr") == 0) {
+        node->base.type = TOKEN_PK_MR;
+        node->k = 1;
+        if (0 > parse_mr_key(in_buf, &keys[0])) return -1;
+        n = 1;
+    } else if (strcmp(word, "multi_mr") == 0) {
+        node->base.type = TOKEN_MULTI_MR;
+
+        uint32_t k;
+        if (parse_unsigned_decimal(in_buf, &k) == -1) {
+            return WITH_ERROR(-1, "Error parsing threshold");
+        }
+
+        while (consume_character(in_buf, ',')) {
+            if (n >= MAX_KEYS_PER_MULTI_MR) {
+                return WITH_ERROR(-1, "Too many keys in multi_mr");
+            }
+            if (0 > parse_mr_key(in_buf, &keys[n])) return -1;
+            ++n;
+        }
+
+        if (n < 1 || k < 1 || k > n) {
+            return WITH_ERROR(-1, "Invalid k and/or n in multi_mr");
+        }
+        node->k = (uint16_t) k;
+    } else {
+        return WITH_ERROR(-1, "Expected pk_mr or multi_mr");
+    }
+
+    if (!consume_character(in_buf, ')')) {
+        return WITH_ERROR(-1, "Expected ')'");
+    }
+
+    // The keys of a leaf decide its leaf version, and the two kinds cannot be mixed
+    for (uint16_t i = 1; i < n; i++) {
+        if ((keys[i].schemes & MR_SCHEME_SHRINCS) != (keys[0].schemes & MR_SCHEME_SHRINCS)) {
+            return WITH_ERROR(-1, "Keys of the PQC and ECC leaf versions mixed in a leaf");
+        }
+    }
+
+    node->keys = (policy_node_mr_key_t *) buffer_alloc(out_buf,
+                                                       (size_t) n * sizeof(policy_node_mr_key_t),
+                                                       true);
+    if (node->keys == NULL) {
+        return WITH_ERROR(-1, "Out of memory");
+    }
+    memcpy(node->keys, keys, (size_t) n * sizeof(policy_node_mr_key_t));
+    node->n = n;
+
+    return 0;
+}
+
+// Parses a TREE expression inside mr(); `depth` is the depth of the node in the tree (0 for the
+// root), which is the length of the Merkle branch of a leaf.
+static int parse_mr_tree(buffer_t *in_buf, buffer_t *out_buf, size_t depth) {
+    if (depth > MAX_MR_TREE_DEPTH) {
+        return WITH_ERROR(-1, "mr() tree depth limit exceeded");
+    }
+
+    policy_node_tree_t *tree_node =
+        (policy_node_tree_t *) buffer_alloc(out_buf, sizeof(policy_node_tree_t), true);
+    if (tree_node == NULL) {
+        return WITH_ERROR(-1, "Out of memory");
+    }
+
+    uint8_t c;
+    if (!buffer_peek(in_buf, &c)) {
+        return WITH_ERROR(-1, "buffer ended too early");
+    }
+
+    if (c != '{') {
+        tree_node->is_leaf = true;
+
+        buffer_alloc(out_buf, 0, true);  // ensure alignment of current pointer
+        tree_node->script = (policy_node_t *) buffer_get_cur(out_buf);
+        if (0 > parse_mr_leaf(in_buf, out_buf)) {
+            return -1;
+        }
+    } else {
+        tree_node->is_leaf = false;
+        buffer_seek_cur(in_buf, 1);  // skip '{'
+
+        buffer_alloc(out_buf, 0, true);  // ensure alignment of current pointer
+        tree_node->left_tree = (policy_node_tree_t *) buffer_get_cur(out_buf);
+        if (0 > parse_mr_tree(in_buf, out_buf, depth + 1)) {
+            return -1;
+        }
+
+        if (!consume_character(in_buf, ',')) {
+            return WITH_ERROR(-1, "Expected a comma");
+        }
+
+        buffer_alloc(out_buf, 0, true);  // ensure alignment of current pointer
+        tree_node->right_tree = (policy_node_tree_t *) buffer_get_cur(out_buf);
+        if (0 > parse_mr_tree(in_buf, out_buf, depth + 1)) {
+            return -1;
+        }
+
+        if (!consume_character(in_buf, '}')) {
+            return WITH_ERROR(-1, "Expected a '}'");
+        }
+    }
+
+    return 0;
+}
+
+// Parses mr(TREE); the initial "mr(" was already consumed
+static int parse_mr(buffer_t *in_buf, buffer_t *out_buf) {
+    policy_node_mr_t *node =
+        (policy_node_mr_t *) buffer_alloc(out_buf, sizeof(policy_node_mr_t), true);
+    if (node == NULL) {
+        return WITH_ERROR(-1, "Out of memory");
+    }
+    memset(node, 0, sizeof(policy_node_mr_t));
+    node->base.type = TOKEN_MR;
+
+    buffer_alloc(out_buf, 0, true);  // ensure alignment of current pointer
+    node->tree = (policy_node_tree_t *) buffer_get_cur(out_buf);
+    if (0 > parse_mr_tree(in_buf, out_buf, 0)) {
+        return WITH_ERROR(-1, "Failed to parse TREE expression");
+    }
+
+    if (!consume_character(in_buf, ')')) {
+        return WITH_ERROR(-1, "Expected ')'");
+    }
+    if (buffer_can_read(in_buf, 1)) {
+        return WITH_ERROR(-1, "Input buffer too long");
+    }
+    return 0;
+}
+
 int parse_descriptor_template(buffer_t *in_buf, void *out, size_t out_len, int version) {
     if ((unsigned long) out % 4 != 0) {
         return WITH_ERROR(-1, "Unaligned pointer");
@@ -2098,7 +2360,17 @@ int parse_descriptor_template(buffer_t *in_buf, void *out, size_t out_len, int v
 
     buffer_t out_buf = buffer_create(out, out_len);
 
-    int result = parse_script(in_buf, &out_buf, version, 0, 0);
+    int result;
+    uint8_t prefix[3];
+    if (version == WALLET_POLICY_VERSION_V2 && buffer_peek_n(in_buf, 0, &prefix[0]) &&
+        buffer_peek_n(in_buf, 1, &prefix[1]) && buffer_peek_n(in_buf, 2, &prefix[2]) &&
+        prefix[0] == 'm' && prefix[1] == 'r' && prefix[2] == '(') {
+        // Pay-to-Merkle-Root descriptor templates are parsed separately
+        buffer_seek_cur(in_buf, 3);
+        result = parse_mr(in_buf, &out_buf);
+    } else {
+        result = parse_script(in_buf, &out_buf, version, 0, 0);
+    }
     if (result < 0) {
         return result;
     }
@@ -2110,6 +2382,8 @@ int parse_descriptor_template(buffer_t *in_buf, void *out, size_t out_len, int v
 int get_policy_segwit_version(const policy_node_t *policy) {
     if (policy->type == TOKEN_TR) {
         return 1;
+    } else if (policy->type == TOKEN_MR) {
+        return 2;
     } else if (policy->type == TOKEN_SH) {
         const policy_node_t *inner = ((const policy_node_with_script_t *) policy)->script;
         if (inner->type == TOKEN_WPKH || inner->type == TOKEN_WSH) {
@@ -2984,6 +3258,8 @@ int traverse_policy_dfs(const policy_node_t *policy_node,
         case TOKEN_MULTI_A:
         case TOKEN_SORTEDMULTI:
         case TOKEN_SORTEDMULTI_A:
+        case TOKEN_PK_MR:
+        case TOKEN_MULTI_MR:
             return 0;
 
         // Nodes with a single child script (including miniscript wrappers)
@@ -3048,6 +3324,11 @@ int traverse_policy_dfs(const policy_node_t *policy_node,
                 return traverse_policy_node_tree(node->tree, callback, callback_state);
             }
             return 0;
+        }
+        // mr nodes always have a tree
+        case TOKEN_MR: {
+            const policy_node_mr_t *node = (const policy_node_mr_t *) policy_node;
+            return traverse_policy_node_tree(node->tree, callback, callback_state);
         }
         case TOKEN_INVALID:
         default:

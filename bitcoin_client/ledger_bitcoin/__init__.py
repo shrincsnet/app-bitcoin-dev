@@ -6,6 +6,7 @@ from .client import createClient
 from .common import Chain
 
 from .wallet import AddressType, WalletPolicy, MultisigWallet, WalletType
+from .p2mr import MrPolicy, MrSignature
 
 __version__ = '0.4.3'
 
@@ -22,5 +23,7 @@ __all__ = [
     "AddressType",
     "WalletPolicy",
     "MultisigWallet",
-    "WalletType"
+    "WalletType",
+    "MrPolicy",
+    "MrSignature"
 ]

@@ -44,7 +44,12 @@ _Static_assert(3 + 34 * MAX_PUBKEYS_PER_P2SH_MULTISIG <= 520,
 // In V1, there is no "/**" suffix, as that is no longer part of the key
 #define MAX_POLICY_KEY_INFO_LEN_V2 (106 + MAX_SERIALIZED_PUBKEY_LENGTH)
 
-#define MAX_POLICY_KEY_INFO_LEN MAX(MAX_POLICY_KEY_INFO_LEN_V1, MAX_POLICY_KEY_INFO_LEN_V2)
+// Key information of a P2MR key: the key origin (max 106 characters), followed by the raw
+// public key in hex (max 132 characters, for P-521 keys)
+#define MAX_POLICY_KEY_INFO_LEN_MR (106 + 2 * 66)
+
+#define MAX_POLICY_KEY_INFO_LEN \
+    MAX(MAX(MAX_POLICY_KEY_INFO_LEN_V1, MAX_POLICY_KEY_INFO_LEN_V2), MAX_POLICY_KEY_INFO_LEN_MR)
 
 // longest supported policy in V1 is "sh(wsh(sortedmulti(5,@0,@1,@2,@3,@4)))", 38 bytes
 #define MAX_DESCRIPTOR_TEMPLATE_LENGTH_V1 40
@@ -187,6 +192,11 @@ typedef enum {
     TOKEN_N,
     TOKEN_L,
     TOKEN_U,
+
+    // Pay-to-Merkle-Root (P2MR, witness v2) prototype; these are not miniscript
+    TOKEN_MR,        // mr(TREE), top-level only
+    TOKEN_PK_MR,     // pk_mr(MRKEY), only as a leaf of mr()
+    TOKEN_MULTI_MR,  // multi_mr(k,MRKEY,...,MRKEY), only as a leaf of mr()
 
     TOKEN_INVALID = -1  // used to mark invalid tokens
 } PolicyNodeType;
@@ -392,6 +402,101 @@ typedef struct {
     policy_node_tree_t *tree;  // NULL if tr(KP)
 } policy_node_tr_t;
 
+/* Pay-to-Merkle-Root (P2MR) prototype.
+ *
+ * A P2MR output (witness version 2) is the Merkle root of a tree of scripts, with no key path.
+ * The descriptor template is mr(TREE), where TREE is a leaf or {TREE,TREE}, and a leaf is one of
+ *   pk_mr(MRKEY)                    <MRKEY> OP_CHECKSIG
+ *   multi_mr(k,MRKEY_1,...,MRKEY_n) <MRKEY_1> OP_CHECKSIG <MRKEY_2> OP_CHECKSIGADD ...
+ *                                   <MRKEY_n> OP_CHECKSIGADD <k> OP_NUMEQUAL
+ * and MRKEY is one of
+ *   shrincs(@S)        PQC leaf version (0xc2), key type 0x01
+ *   hybrid(@S,@P)      PQC leaf version (0xc2), key type 0x03
+ *   hybrid(@S,@P,@X)   PQC leaf version (0xc2), key type 0x07
+ *   p521(@P)           ECC leaf version (0xc4), 66-byte key
+ *   p521(@P,@X)        ECC leaf version (0xc4), 98-byte key
+ * where @S, @P, @X are indexes in the vector of keys information of a SHRINCS key (48 bytes),
+ * an x-only P-521 key (66 bytes) and an x-only secp256k1 key (32 bytes) respectively.
+ * None of these keys can be derived from an extended public key: there is no derivation step,
+ * and a wallet policy describes exactly one script.
+ */
+
+// Signature schemes of a P2MR key; the type of a key is the bitmask of its schemes.
+#define MR_SCHEME_SHRINCS   0x01
+#define MR_SCHEME_P521      0x02
+#define MR_SCHEME_SECP256K1 0x04
+
+// Leaf versions of P2MR
+#define MR_LEAF_VERSION_PQC 0xc2
+#define MR_LEAF_VERSION_ECC 0xc4
+
+// Sizes of the public keys of each scheme
+#define MR_SHRINCS_PUBKEY_SIZE   48
+#define MR_P521_PUBKEY_SIZE      66
+#define MR_SECP256K1_PUBKEY_SIZE 32
+
+// The largest public key as pushed in a script: type byte, SHRINCS, P-521 and secp256k1 keys
+#define MR_MAX_SCRIPT_KEY_SIZE \
+    (1 + MR_SHRINCS_PUBKEY_SIZE + MR_P521_PUBKEY_SIZE + MR_SECP256K1_PUBKEY_SIZE)
+
+// Maximum number of keys in a multi_mr
+#define MAX_KEYS_PER_MULTI_MR 16
+
+// Maximum depth of a leaf in the script tree of mr() (that is, the maximum length of the Merkle
+// branch in the control block)
+#define MAX_MR_TREE_DEPTH 8
+
+// 8 bytes
+typedef struct {
+    uint8_t schemes;  // bitmask of MR_SCHEME_SHRINCS, MR_SCHEME_P521, MR_SCHEME_SECP256K1
+    // indexes in the vector of keys information; only meaningful for the schemes of this key
+    uint16_t key_index_shrincs;
+    uint16_t key_index_p521;
+    uint16_t key_index_secp256k1;
+} policy_node_mr_key_t;
+
+// 16 bytes
+typedef struct {
+    struct policy_node_s base;   // type is TOKEN_PK_MR or TOKEN_MULTI_MR
+    uint16_t k;                  // threshold (1 for pk_mr)
+    uint16_t n;                  // number of keys (1 for pk_mr)
+    policy_node_mr_key_t *keys;  // pointer to array of exactly n keys
+} policy_node_mr_leaf_t;
+
+// 12 bytes
+typedef struct {
+    struct policy_node_s base;  // type is TOKEN_MR
+    policy_node_tree_t *tree;   // never NULL; its leaves are policy_node_mr_leaf_t
+} policy_node_mr_t;
+
+/**
+ * Returns the leaf version of a leaf of mr(): MR_LEAF_VERSION_PQC if its keys have a SHRINCS
+ * key, MR_LEAF_VERSION_ECC otherwise. All the keys of a leaf are of the same kind.
+ */
+static inline uint8_t mr_leaf_version(const policy_node_mr_leaf_t *leaf) {
+    return (leaf->keys[0].schemes & MR_SCHEME_SHRINCS) ? MR_LEAF_VERSION_PQC : MR_LEAF_VERSION_ECC;
+}
+
+// Key information of a raw P2MR public key, see parse_mr_key_info
+typedef struct {
+    uint32_t master_key_derivation[MAX_BIP388_XPUB_DERIVATION_STEPS];
+    uint8_t master_key_fingerprint[4];
+    uint8_t master_key_derivation_len;
+    uint8_t has_key_origin;
+    uint8_t key_len;  // 32 (x-only secp256k1), 48 (SHRINCS) or 66 (x-only P-521)
+    uint8_t key[MR_P521_PUBKEY_SIZE];
+} mr_key_info_t;
+
+/**
+ * Parses a string representing the key information of a raw P2MR public key: an optional key
+ * origin, followed by the public key in lowercase hex, which must be 64, 96 or 132 characters.
+ * Example:
+ * "[d34db33f/360'/1'/0'/0']8f2a...(96 hex characters)"
+ *
+ * @return 0 on success, a negative number on failure.
+ */
+int parse_mr_key_info(buffer_t *buffer, mr_key_info_t *out);
+
 /**
  * Parses the string in the `buffer` as a serialized policy map into `header`
  *
@@ -447,7 +552,7 @@ int parse_descriptor_template(buffer_t *in_buf, void *out, size_t out_len, int v
  *
  * @param policy the root node of the wallet policy
  * @return -1 if it's a legacy policy, 0 if it is a policy for SegwitV0 (possibly nested), 1 for
- * SegwitV1 (taproot).
+ * SegwitV1 (taproot), 2 for SegwitV2 (Pay-to-Merkle-Root).
  */
 int get_policy_segwit_version(const policy_node_t *policy);
 

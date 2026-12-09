@@ -41,6 +41,7 @@
 #include "psbt_fields.h"
 #include "sighash.h"
 #include "sign_psbt_cache.h"
+#include "sign_input_mr.h"
 #include "sw.h"
 
 /**
@@ -106,6 +107,16 @@ void input_keys_callback(dispatcher_context_t *dc,
             }
         } else if (key_type == PSBT_IN_MUSIG2_PUB_NONCE) {
             callback_data->state->has_musig2_pub_nonces = true;
+        } else if (key_type == PSBT_IN_PROPRIETARY) {
+            // Pay-to-Merkle-Root leaf script: the key data is the identifier "p2mr", the subtype
+            // 0x00 and the control block of the leaf
+            size_t keydata_len = data->size - data->offset;
+            if (keydata_len >= sizeof(PSBT_IN_MR_LEAF_SCRIPT_PREFIX) - 1 &&
+                memcmp(data->ptr + data->offset,
+                       PSBT_IN_MR_LEAF_SCRIPT_PREFIX + 1,
+                       sizeof(PSBT_IN_MR_LEAF_SCRIPT_PREFIX) - 1) == 0) {
+                callback_data->input->has_mr_leaf_script = true;
+            }
         }
     }
 }

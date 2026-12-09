@@ -44,6 +44,7 @@
 #include "policy.h"
 #include "psbt.h"
 #include "psbt_fields.h"
+#include "sign_input_mr.h"
 #include "sign_psbt_cache.h"
 #include "stream_merkleized_map_value.h"
 #include "sw.h"
@@ -506,6 +507,11 @@ bool fill_internal_key_expressions(dispatcher_context_t *dc, sign_psbt_state_t *
 
     st->account.n_internal_key_expressions = 0;
     memset(st->account.internal_key_expressions, 0, sizeof(st->account.internal_key_expressions));
+
+    if (st->account.policy_map->type == TOKEN_MR) {
+        // Pay-to-Merkle-Root policies have no key expressions: their keys are of other kinds
+        return fill_mr_account(dc, st);
+    }
 
     // find and parse our registered key info in the wallet
     keyexpr_info_t keyexpr_info;

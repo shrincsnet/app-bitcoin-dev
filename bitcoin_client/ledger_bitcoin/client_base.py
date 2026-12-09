@@ -4,6 +4,8 @@ from io import BytesIO
 
 from ledgercomm.interfaces.hid_device import HID
 
+from .p2mr import MrSignature
+
 from .transport import Transport
 
 from .common import Chain
@@ -131,7 +133,8 @@ class UnknownSignPsbtYieldedObject:
 
 
 SignPsbtYieldedObject = Union[PartialSignature,
-                              MusigPubNonce, MusigPartialSignature, UnknownSignPsbtYieldedObject]
+                              MusigPubNonce, MusigPartialSignature, UnknownSignPsbtYieldedObject,
+                              MrSignature]
 
 
 class Client:

@@ -585,6 +585,7 @@ bool __attribute__((noinline)) compute_sighash_segwitv1(
     size_t scriptPubKey_len,
     const uint8_t *tapleaf_hash,
     uint8_t sighash_byte,
+    uint8_t key_version,
     uint8_t sighash[static 32]) {
     LOG_PROCESSOR(__FILE__, __LINE__, __func__);
 
@@ -688,7 +689,7 @@ bool __attribute__((noinline)) compute_sighash_segwitv1(
     if (tapleaf_hash != NULL) {
         // If spending a tapscript, append the Common Signature Message Extension per BIP-0342
         crypto_hash_update(&sighash_context.header, tapleaf_hash, 32);
-        crypto_hash_update_u8(&sighash_context.header, 0x00);         // key_version
+        crypto_hash_update_u8(&sighash_context.header, key_version);
         crypto_hash_update_u32(&sighash_context.header, 0xffffffff);  // no OP_CODESEPARATOR
     }
 

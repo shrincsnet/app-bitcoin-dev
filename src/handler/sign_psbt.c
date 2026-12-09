@@ -114,6 +114,11 @@ static void sign_psbt(dispatcher_context_t *dc,
         }
     }
 
+    if (st->account.policy_map->type == TOKEN_MR) {
+        // Pay-to-Merkle-Root policies have no key expressions, and never use MuSig2
+        only_signing_for_musig = false;
+    }
+
     // compute all the tx-wide hashes
     if (!compute_tx_hashes(dc, st, &signing_state->tx_hashes)) {
         return;

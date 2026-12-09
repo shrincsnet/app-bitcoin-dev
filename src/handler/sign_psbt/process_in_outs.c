@@ -105,6 +105,16 @@ int is_in_out_internal(dispatcher_context_t *dispatcher_context,
                        sign_psbt_cache_t *sign_psbt_cache,
                        const in_out_info_t *in_out_info,
                        bool is_input) {
+    if (state->account.policy_map->type == TOKEN_MR) {
+        // A Pay-to-Merkle-Root policy has exactly one script, and no derivations: the inputs
+        // and the outputs with that script are internal (so, an output is a change output if
+        // it pays to the only address of the wallet policy).
+        return in_out_info->scriptPubKey_len == sizeof(state->account.mr_script) &&
+               memcmp(in_out_info->scriptPubKey,
+                      state->account.mr_script,
+                      sizeof(state->account.mr_script)) == 0;
+    }
+
     // If we did not find any info about the pubkey associated to the key expression we're
     // considering, then it's external
     if (!in_out_info->key_expression_found) {

@@ -20,6 +20,9 @@ class ClientCommandCode(IntEnum):
 
 CCMD_YIELD_MUSIG_PUBNONCE_TAG = 0xFFFFFFFF
 CCMD_YIELD_MUSIG_PARTIALSIGNATURE_TAG = 0xFFFFFFFE
+# Pay-to-Merkle-Root prototype: a signature is yielded in parts, see _collect_signpsbt_yielded_values
+CCMD_YIELD_P2MR_SIGNATURE_BEGIN_TAG = 0xFFFFFFFD
+CCMD_YIELD_P2MR_SIGNATURE_CHUNK_TAG = 0xFFFFFFFC
 
 
 class ClientCommand:

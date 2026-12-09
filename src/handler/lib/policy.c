@@ -14,6 +14,7 @@
 #include "get_merkle_leaf_element.h"
 #include "get_preimage.h"
 #include "musig.h"
+#include "p2mr.h"
 #include "script.h"
 #include "segwit_addr.h"
 #include "wallet.h"
@@ -1165,6 +1166,24 @@ int get_wallet_script(dispatcher_context_t *dispatcher_context,
         crypto_tr_tweak_pubkey(compressed_pubkey + 1, h, h_length, &parity, out + 2);
 
         return 34;
+    } else if (policy->type == TOKEN_MR) {
+        // Pay-to-Merkle-Root: witness version 2, and the witness program is the Merkle root of
+        // the script tree. There is no key path, and no derivation (wdi's change and
+        // address_index are not used: a wallet policy has exactly one script).
+        const policy_node_mr_t *mr_policy = (const policy_node_mr_t *) policy;
+
+        out[0] = OP_2;
+        out[1] = 32;  // PUSH 32 bytes
+
+        if (0 > mr_compute_tree_hash(dispatcher_context,
+                                     wdi->keys_merkle_root,
+                                     wdi->n_keys,
+                                     mr_policy->tree,
+                                     out + 2)) {
+            return -1;
+        }
+
+        return 34;
     }
 
     PRINTF("Invalid or unsupported top-level script\n");
@@ -1345,6 +1364,9 @@ __attribute__((noinline)) int get_wallet_internal_script_hash(
             case TOKEN_TR:
             case TOKEN_SH:
             case TOKEN_WSH:
+            case TOKEN_MR:
+            case TOKEN_PK_MR:
+            case TOKEN_MULTI_MR:
                 PRINTF("Unexpected token type: %d\n", node->policy_node->type);
                 return -1;
 
@@ -1420,6 +1442,29 @@ bool is_wallet_policy_standard(dispatcher_context_t *dispatcher_context,
                                const policy_node_t *descriptor_template,
                                int *out_bip44_purpose,
                                uint32_t *out_bip44_account) {
+    if (descriptor_template->type == TOKEN_MR) {
+        if (!MR_PROTOTYPE_ENABLED) {
+            return false;
+        }
+
+        // Pay-to-Merkle-Root policies have keys of their own kinds
+        uint32_t mr_account;
+        if (!mr_is_wallet_policy_standard(dispatcher_context,
+                                          wallet_policy_header,
+                                          descriptor_template,
+                                          &mr_account)) {
+            PRINTF("Non-standard mr() policy, and no hmac provided\n");
+            return false;
+        }
+        if (out_bip44_purpose != NULL) {
+            *out_bip44_purpose = MR_BIP44_PURPOSE;
+        }
+        if (out_bip44_account != NULL) {
+            *out_bip44_account = mr_account;
+        }
+        return true;
+    }
+
     // Based on the address type, we set the expected bip44 purpose
     int bip44_purpose = get_bip44_purpose(descriptor_template);
     if (bip44_purpose < 0) {
@@ -1594,6 +1639,13 @@ int get_keyexpr_by_index(const policy_node_t *policy,
         case TOKEN_HASH160:
             return 0;
 
+        // Pay-to-Merkle-Root policies have no key expressions: their keys are not derived from
+        // extended public keys, and are handled separately (see p2mr.h)
+        case TOKEN_MR:
+        case TOKEN_PK_MR:
+        case TOKEN_MULTI_MR:
+            return 0;
+
         // terminal nodes with exactly 1 key
         case TOKEN_PK_K:
         case TOKEN_PK_H:
@@ -1741,6 +1793,10 @@ int get_keyexpr_by_index(const policy_node_t *policy,
 int count_distinct_keys_info(const policy_node_t *policy, size_t n_keys) {
     if (n_keys > MAX_N_KEYS_IN_WALLET_POLICY) {
         return -1;
+    }
+
+    if (policy->type == TOKEN_MR) {
+        return mr_count_distinct_keys_info(((const policy_node_mr_t *) policy)->tree, n_keys);
     }
 
     // bitvector of key indices referenced anywhere in the policy
@@ -1967,6 +2023,12 @@ int is_policy_sane(dispatcher_context_t *dispatcher_context,
                    int wallet_version,
                    const uint8_t keys_merkle_root[static 32],
                    uint32_t n_keys) {
+    if (policy->type == TOKEN_MR) {
+        // Pay-to-Merkle-Root policies have no derivations that could collide, and the same key
+        // can be in several leaves (for instance, a P-521 key alone and in a hybrid key).
+        return MR_PROTOTYPE_ENABLED ? 0 : -1;
+    }
+
     if (policy->type == TOKEN_WSH) {
         const policy_node_t *inner = ((const policy_node_with_script_t *) policy)->script;
         if (inner->flags.is_miniscript) {

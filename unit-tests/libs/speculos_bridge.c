@@ -86,6 +86,14 @@ cx_err_t cx_ecdomain_parameters_length(cx_curve_t curve, size_t *length) {
     return sys_cx_ecdomain_parameters_length(curve, length);
 }
 
+cx_err_t cx_ecdomain_parameter(cx_curve_t cv, cx_curve_dom_param_t id, uint8_t *p, uint32_t p_len) {
+    return sys_cx_ecdomain_parameter(cv, id, p, p_len);
+}
+
+cx_err_t cx_ecdomain_generator(cx_curve_t cv, uint8_t *Gx, uint8_t *Gy, size_t len) {
+    return sys_cx_ecdomain_generator(cv, Gx, Gy, len);
+}
+
 cx_err_t cx_ecpoint_alloc(cx_ecpoint_t *P, cx_curve_t cv) {
     return sys_cx_ecpoint_alloc(P, cv);
 }
@@ -267,6 +275,12 @@ cx_err_t cx_hash_no_throw(cx_hash_t *hash,
 cx_err_t cx_sha256_init_no_throw(cx_sha256_t *hash) {
     /* Per the SDK header, this function always returns CX_OK. */
     cx_sha256_init(hash);
+    return CX_OK;
+}
+
+cx_err_t cx_sha512_init_no_throw(cx_sha512_t *hash) {
+    /* Per the SDK header, this function always returns CX_OK. */
+    cx_sha512_init(hash);
     return CX_OK;
 }
 
@@ -674,6 +688,11 @@ int ED25519_verify(const uint8_t *msg,
     (void) sig;
     (void) pub;
     STUB_ABORT("ED25519_verify");
+}
+
+/* The app lets the device process its events during the long computations of
+ * SHRINCS (see mr_shrincs_tick); there are no events on the host. */
+void io_seproxyhal_io_heartbeat(void) {
 }
 
 /* ------------------------------------------------------------------

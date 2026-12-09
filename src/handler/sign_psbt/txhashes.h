@@ -99,6 +99,9 @@ bool __attribute__((noinline)) compute_sighash_segwitv0(
  * @param[in] tapleaf_hash Array containing the Taproot leaf hash. It must be NULL if spending using
  * the key path; otherwise, it is a pointer to a 32-byte array.
  * @param[in] sighash_byte The sighash type byte.
+ * @param[in] key_version The key_version of the Common Signature Message Extension of BIP-0342,
+ * only used if tapleaf_hash is not NULL: 0 for tapscript; for Pay-to-Merkle-Root leaves (where
+ * tapleaf_hash is the hash of the leaf, which commits to its leaf version), see mr_key_version.
  * @param[out] sighash Array where the computed sighash will be stored (must be at least 32 bytes).
  * @return true if the computation is successful, false otherwise.
  */
@@ -112,4 +115,5 @@ bool __attribute__((noinline)) compute_sighash_segwitv1(
     size_t scriptPubKey_len,
     const uint8_t *tapleaf_hash,
     uint8_t sighash_byte,
+    uint8_t key_version,
     uint8_t sighash[static 32]);

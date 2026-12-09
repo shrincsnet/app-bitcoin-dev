@@ -80,6 +80,11 @@ const command_descriptor_t COMMAND_DESCRIPTORS[] = {
         .ins = SIGN_MESSAGE,
         .handler = (command_handler_t)handler_sign_message
     },
+    {
+        .cla = CLA_APP,
+        .ins = GET_MR_PUBKEY,
+        .handler = (command_handler_t)handler_get_mr_pubkey
+    },
 };
 // clang-format on
 

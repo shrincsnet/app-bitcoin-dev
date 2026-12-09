@@ -10,13 +10,15 @@ from ._embit.networks import NETWORKS
 
 from .command_builder import BitcoinCommandBuilder, BitcoinInsType
 from .common import Chain, read_uint, read_varint
-from .client_command import ClientCommandInterpreter, CCMD_YIELD_MUSIG_PARTIALSIGNATURE_TAG, CCMD_YIELD_MUSIG_PUBNONCE_TAG
+from .client_command import ClientCommandInterpreter, CCMD_YIELD_MUSIG_PARTIALSIGNATURE_TAG, CCMD_YIELD_MUSIG_PUBNONCE_TAG, \
+    CCMD_YIELD_P2MR_SIGNATURE_BEGIN_TAG, CCMD_YIELD_P2MR_SIGNATURE_CHUNK_TAG
 from .client_base import Client, MusigPartialSignature, MusigPubNonce, SignPsbtYieldedObject, UnknownSignPsbtYieldedObject, TransportClient, PartialSignature
 from .client_legacy import LegacyClient
 from .exception import DeviceException
 from .errors import UnknownDeviceError
 from .merkle import get_merkleized_map_commitment
 from .wallet import WalletPolicy, WalletType
+from .p2mr import MrPolicy, MrSignature, is_mr_descriptor_template
 from .psbt import PSBT, normalize_psbt
 from ._serialize import deser_compact_size
 
@@ -174,6 +176,50 @@ def _decode_signpsbt_yielded_value(res: bytes) -> Tuple[int, SignPsbtYieldedObje
 
         return((input_index, _make_partial_signature(pubkey_augm, signature)))
 
+
+
+def _collect_signpsbt_yielded_values(results: List[bytes]) -> List[Tuple[int, SignPsbtYieldedObject]]:
+    """Decodes the values yielded by sign_psbt.
+
+    The signatures of Pay-to-Merkle-Root inputs are too long for a single response of the device:
+    each is yielded as a P2MR_SIGNATURE_BEGIN, with the input index, the public key as the leaf
+    script pushes it followed by the leaf hash, and the length of the signature; and then as many
+    P2MR_SIGNATURE_CHUNK as it takes, each with the input index and the next bytes of the signature.
+    """
+    results_list: List[Tuple[int, SignPsbtYieldedObject]] = []
+    pending = None  # (input_index, pubkey_augm, signature_len, bytearray)
+    for res in results:
+        res_buffer = BytesIO(res)
+        tag = read_varint(res_buffer)
+        if tag == CCMD_YIELD_P2MR_SIGNATURE_BEGIN_TAG:
+            if pending is not None:
+                raise RuntimeError("Invalid response: incomplete P2MR signature")
+            input_index = read_varint(res_buffer)
+            pubkey_augm_len = read_uint(res_buffer, 8)
+            pubkey_augm = res_buffer.read(pubkey_augm_len)
+            signature_len = read_varint(res_buffer)
+            if len(pubkey_augm) != pubkey_augm_len or pubkey_augm_len <= 32 or signature_len == 0:
+                raise RuntimeError("Invalid response: malformed P2MR signature")
+            pending = (input_index, pubkey_augm, signature_len, bytearray())
+        elif tag == CCMD_YIELD_P2MR_SIGNATURE_CHUNK_TAG:
+            if pending is None or read_varint(res_buffer) != pending[0]:
+                raise RuntimeError("Invalid response: unexpected chunk of a P2MR signature")
+            input_index, pubkey_augm, signature_len, signature = pending
+            signature += res_buffer.read()
+            if len(signature) > signature_len:
+                raise RuntimeError("Invalid response: P2MR signature too long")
+            if len(signature) == signature_len:
+                results_list.append((input_index, MrSignature(
+                    pubkey=pubkey_augm[:-32], leaf_hash=pubkey_augm[-32:], signature=bytes(signature))))
+                pending = None
+        else:
+            if pending is not None:
+                raise RuntimeError("Invalid response: incomplete P2MR signature")
+            results_list.append(_decode_signpsbt_yielded_value(res))
+
+    if pending is not None:
+        raise RuntimeError("Invalid response: incomplete P2MR signature")
+    return results_list
 
 
 class NewClient(Client):
@@ -354,12 +400,7 @@ class NewClient(Client):
         if any(len(x) <= 1 for x in results):
             raise RuntimeError("Invalid response")
 
-        results_list: List[Tuple[int, SignPsbtYieldedObject]] = []
-        for res in results:
-            input_index, obj = _decode_signpsbt_yielded_value(res)
-            results_list.append((input_index, obj))
-
-        return results_list
+        return _collect_signpsbt_yielded_values(results)
 
     def get_master_fingerprint(self) -> bytes:
         sw, response = self._make_request(self.builder.get_master_fingerprint())
@@ -387,7 +428,24 @@ class NewClient(Client):
 
         return base64.b64encode(response).decode('utf-8')
 
+    def get_mr_pubkey(self, scheme: int, path: str) -> bytes:
+        """Pay-to-Merkle-Root prototype: gets the public key that the device derives at a path for
+        a signature scheme (p2mr.SCHEME_SHRINCS, p2mr.SCHEME_P521 or p2mr.SCHEME_SECP256K1).
+
+        Only the paths m/360'/coin_type'/account'/index' are allowed. The generation of a SHRINCS
+        key takes a while."""
+        sw, response = self._make_request(self.builder.get_mr_pubkey(scheme, path))
+
+        if sw != 0x9000:
+            raise DeviceException(error_code=sw, ins=BitcoinInsType.GET_MR_PUBKEY)
+
+        return response
+
     def _derive_address_for_policy(self, wallet: WalletPolicy, change: bool, address_index: int) -> Optional[str]:
+        if is_mr_descriptor_template(wallet.descriptor_template):
+            # Pay-to-Merkle-Root policies have exactly one address
+            return MrPolicy(wallet.descriptor_template, wallet.keys_info).address(self.chain)
+
         desc_str = wallet.get_descriptor(change)
 
         # Since embit does not support musig() in descriptors, we replace each

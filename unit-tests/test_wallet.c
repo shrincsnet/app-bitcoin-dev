@@ -404,6 +404,200 @@ static void test_get_policy_segwit_version(void **state) {
     assert(get_policy_segwit_version(policy) == 1);
 }
 
+// Pay-to-Merkle-Root (P2MR) prototype: mr() descriptor templates
+static void test_parse_policy_mr(void **state) {
+    (void) state;
+
+    uint8_t out[MAX_WALLET_POLICY_BYTES];
+    int res;
+
+    // A SHRINCS key in a leaf of the PQC leaf version, a P-521 key in one of the ECC leaf version
+    res = parse_policy("mr({pk_mr(shrincs(@0)),pk_mr(p521(@1))})", out, sizeof(out));
+    assert_true(res >= 0);
+
+    policy_node_mr_t *root = (policy_node_mr_t *) out;
+    assert_int_equal(root->base.type, TOKEN_MR);
+    assert_int_equal(get_policy_segwit_version((policy_node_t *) out), 2);
+    assert_int_equal(root->tree->is_leaf, false);
+    assert_int_equal(root->tree->left_tree->is_leaf, true);
+    assert_int_equal(root->tree->right_tree->is_leaf, true);
+
+    policy_node_mr_leaf_t *leaf = (policy_node_mr_leaf_t *) root->tree->left_tree->script;
+    assert_int_equal(leaf->base.type, TOKEN_PK_MR);
+    assert_int_equal(leaf->k, 1);
+    assert_int_equal(leaf->n, 1);
+    assert_int_equal(leaf->keys[0].schemes, MR_SCHEME_SHRINCS);
+    assert_int_equal(leaf->keys[0].key_index_shrincs, 0);
+    assert_int_equal(mr_leaf_version(leaf), MR_LEAF_VERSION_PQC);
+
+    leaf = (policy_node_mr_leaf_t *) root->tree->right_tree->script;
+    assert_int_equal(leaf->base.type, TOKEN_PK_MR);
+    assert_int_equal(leaf->keys[0].schemes, MR_SCHEME_P521);
+    assert_int_equal(leaf->keys[0].key_index_p521, 1);
+    assert_int_equal(mr_leaf_version(leaf), MR_LEAF_VERSION_ECC);
+
+    // The hybrid keys, with and without a secp256k1 key
+    res = parse_policy("mr({pk_mr(hybrid(@0,@1,@2)),pk_mr(p521(@1,@2))})", out, sizeof(out));
+    assert_true(res >= 0);
+    root = (policy_node_mr_t *) out;
+
+    leaf = (policy_node_mr_leaf_t *) root->tree->left_tree->script;
+    assert_int_equal(leaf->keys[0].schemes,
+                     MR_SCHEME_SHRINCS | MR_SCHEME_P521 | MR_SCHEME_SECP256K1);
+    assert_int_equal(leaf->keys[0].key_index_shrincs, 0);
+    assert_int_equal(leaf->keys[0].key_index_p521, 1);
+    assert_int_equal(leaf->keys[0].key_index_secp256k1, 2);
+    assert_int_equal(mr_leaf_version(leaf), MR_LEAF_VERSION_PQC);
+
+    leaf = (policy_node_mr_leaf_t *) root->tree->right_tree->script;
+    assert_int_equal(leaf->keys[0].schemes, MR_SCHEME_P521 | MR_SCHEME_SECP256K1);
+    assert_int_equal(leaf->keys[0].key_index_p521, 1);
+    assert_int_equal(leaf->keys[0].key_index_secp256k1, 2);
+    assert_int_equal(mr_leaf_version(leaf), MR_LEAF_VERSION_ECC);
+
+    // A single leaf; the signer does not judge the tree
+    res = parse_policy("mr(pk_mr(hybrid(@0,@1)))", out, sizeof(out));
+    assert_true(res >= 0);
+    root = (policy_node_mr_t *) out;
+    assert_int_equal(root->tree->is_leaf, true);
+    leaf = (policy_node_mr_leaf_t *) root->tree->script;
+    assert_int_equal(leaf->keys[0].schemes, MR_SCHEME_SHRINCS | MR_SCHEME_P521);
+
+    // multi_mr, and a deeper tree
+    res = parse_policy(
+        "mr({multi_mr(2,p521(@0),p521(@1),p521(@2,@3)),{multi_mr(1,shrincs(@4)),pk_mr(shrincs(@5))}})",
+        out,
+        sizeof(out));
+    assert_true(res >= 0);
+    root = (policy_node_mr_t *) out;
+
+    leaf = (policy_node_mr_leaf_t *) root->tree->left_tree->script;
+    assert_int_equal(leaf->base.type, TOKEN_MULTI_MR);
+    assert_int_equal(leaf->k, 2);
+    assert_int_equal(leaf->n, 3);
+    assert_int_equal(leaf->keys[1].schemes, MR_SCHEME_P521);
+    assert_int_equal(leaf->keys[1].key_index_p521, 1);
+    assert_int_equal(leaf->keys[2].schemes, MR_SCHEME_P521 | MR_SCHEME_SECP256K1);
+    assert_int_equal(leaf->keys[2].key_index_secp256k1, 3);
+
+    assert_int_equal(root->tree->right_tree->is_leaf, false);
+    leaf = (policy_node_mr_leaf_t *) root->tree->right_tree->left_tree->script;
+    assert_int_equal(leaf->base.type, TOKEN_MULTI_MR);
+    assert_int_equal(leaf->k, 1);
+    assert_int_equal(leaf->n, 1);
+    leaf = (policy_node_mr_leaf_t *) root->tree->right_tree->right_tree->script;
+    assert_int_equal(leaf->base.type, TOKEN_PK_MR);
+    assert_int_equal(leaf->keys[0].key_index_shrincs, 5);
+}
+
+static void test_parse_policy_mr_failures(void **state) {
+    (void) state;
+
+    uint8_t out[MAX_WALLET_POLICY_BYTES];
+
+    assert_true(0 > parse_policy("mr()", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr({pk_mr(shrincs(@0))})", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr({pk_mr(shrincs(@0)),pk_mr(p521(@1))}", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr({pk_mr(shrincs(@0)),pk_mr(p521(@1))}) ", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr({pk_mr(shrincs(@0)),pk_mr(p521(@1)),pk_mr(p521(@1))})",
+                                 out,
+                                 sizeof(out)));
+
+    // no derivations: the keys are used as they are
+    assert_true(0 > parse_policy("mr(pk_mr(shrincs(@0/**)))", out, sizeof(out)));
+
+    // not the leaves or the keys of mr()
+    assert_true(0 > parse_policy("mr(pk(@0/**))", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr(pk_mr(@0))", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr(pk_mr(shrincs(@0,@1)))", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr(pk_mr(hybrid(@0)))", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr(pk_mr(hybrid(@0,@1,@2,@3)))", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr(pk_mr(p521(@0,@1,@2)))", out, sizeof(out)));
+
+    // the threshold
+    assert_true(0 > parse_policy("mr(multi_mr(0,p521(@0)))", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr(multi_mr(2,p521(@0)))", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr(multi_mr(1))", out, sizeof(out)));
+
+    // keys of the PQC and of the ECC leaf versions in the same leaf
+    assert_true(0 > parse_policy("mr(multi_mr(1,shrincs(@0),p521(@1)))", out, sizeof(out)));
+    assert_true(0 > parse_policy("mr(multi_mr(1,p521(@1),hybrid(@0,@1)))", out, sizeof(out)));
+
+    // mr() and its leaves are not valid anywhere else
+    assert_true(0 > parse_policy("wsh(mr(pk_mr(p521(@0))))", out, sizeof(out)));
+    assert_true(0 > parse_policy("tr(@0/**,pk_mr(p521(@1)))", out, sizeof(out)));
+    assert_true(0 > parse_policy("pk_mr(p521(@0))", out, sizeof(out)));
+
+    // too deep: the leaves can be at most MAX_MR_TREE_DEPTH levels under the root
+    char deep[MAX_DESCRIPTOR_TEMPLATE_LENGTH];
+    size_t len = 0;
+    len += snprintf(deep + len, sizeof(deep) - len, "mr(");
+    for (int i = 0; i < MAX_MR_TREE_DEPTH + 1; i++) {
+        len += snprintf(deep + len, sizeof(deep) - len, "{pk_mr(p521(@0)),");
+    }
+    len += snprintf(deep + len, sizeof(deep) - len, "pk_mr(p521(@0))");
+    for (int i = 0; i < MAX_MR_TREE_DEPTH + 1; i++) {
+        len += snprintf(deep + len, sizeof(deep) - len, "}");
+    }
+    len += snprintf(deep + len, sizeof(deep) - len, ")");
+    assert_true(0 > parse_policy(deep, out, sizeof(out)));
+}
+
+static void test_parse_mr_key_info(void **state) {
+    (void) state;
+
+    // 32, 48 and 66 bytes in lowercase hex: a secp256k1, a SHRINCS and a P-521 public key
+    char hex[2 * MR_P521_PUBKEY_SIZE + 1];
+    memset(hex, 'a', sizeof(hex));
+
+    static const struct {
+        size_t key_len;
+        bool valid;
+    } cases[] = {{32, true}, {48, true}, {66, true}, {33, false}, {65, false}, {0, false}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char key_info_str[64 + sizeof(hex)];
+        int len = snprintf(key_info_str,
+                           sizeof(key_info_str),
+                           "[f5acc2fd/360'/1'/0'/1']%.*s",
+                           (int) (2 * cases[i].key_len),
+                           hex);
+        buffer_t buf = buffer_create(key_info_str, len);
+        mr_key_info_t key_info;
+        int res = parse_mr_key_info(&buf, &key_info);
+        if (!cases[i].valid) {
+            assert_true(res < 0);
+            continue;
+        }
+        assert_int_equal(res, 0);
+        assert_int_equal(key_info.has_key_origin, 1);
+        assert_memory_equal(key_info.master_key_fingerprint, "\xf5\xac\xc2\xfd", 4);
+        assert_int_equal(key_info.master_key_derivation_len, 4);
+        assert_int_equal(key_info.master_key_derivation[0], 0x80000000 + 360);
+        assert_int_equal(key_info.master_key_derivation[3], 0x80000000 + 1);
+        assert_int_equal(key_info.key_len, cases[i].key_len);
+        assert_int_equal(key_info.key[0], 0xaa);
+        assert_int_equal(key_info.key[cases[i].key_len - 1], 0xaa);
+    }
+
+    // no key origin
+    buffer_t buf = buffer_create(hex, 2 * MR_SHRINCS_PUBKEY_SIZE);
+    mr_key_info_t key_info;
+    assert_int_equal(parse_mr_key_info(&buf, &key_info), 0);
+    assert_int_equal(key_info.has_key_origin, 0);
+    assert_int_equal(key_info.key_len, MR_SHRINCS_PUBKEY_SIZE);
+
+    // not hex, and not lowercase
+    char bad[2 * MR_SECP256K1_PUBKEY_SIZE + 1];
+    memset(bad, 'a', sizeof(bad));
+    bad[5] = 'g';
+    buf = buffer_create(bad, 2 * MR_SECP256K1_PUBKEY_SIZE);
+    assert_true(0 > parse_mr_key_info(&buf, &key_info));
+    bad[5] = 'A';
+    buf = buffer_create(bad, 2 * MR_SECP256K1_PUBKEY_SIZE);
+    assert_true(0 > parse_mr_key_info(&buf, &key_info));
+}
+
 // Regression test: parse_unsigned_decimal must reject values that overflow uint32_t.
 // 5368709120 == 10 * 0x20000000 == 0x1_4000_0000 which does not fit in 32 bits;
 // the old overflow check silently truncated it to 0x40000000, failing to detect
@@ -1200,6 +1394,9 @@ int main() {
         cmocka_unit_test(test_parse_policy_tr_multi_a_musig),
         cmocka_unit_test(test_parse_policy_tr_multi_a_two_musigs),
         cmocka_unit_test(test_get_policy_segwit_version),
+        cmocka_unit_test(test_parse_policy_mr),
+        cmocka_unit_test(test_parse_policy_mr_failures),
+        cmocka_unit_test(test_parse_mr_key_info),
         cmocka_unit_test(test_parse_unsigned_decimal_overflow),
         cmocka_unit_test(test_parse_keyexpr_multipath_hardened_boundary),
         cmocka_unit_test(test_parse_key_info_xpub_decoded_length),

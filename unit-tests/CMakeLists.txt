@@ -213,7 +213,7 @@ if(SPECULOS AND SPECULOS_SRC)
   function(app_apply_real_sdk_config target)
     target_compile_definitions(${target} PRIVATE
       HAVE_HASH HAVE_RIPEMD160 HAVE_SHA256 HAVE_SHA512 HAVE_HMAC HAVE_MATH
-      HAVE_ECC HAVE_ECC_WEIERSTRASS HAVE_SECP256K1_CURVE HAVE_ECDSA HAVE_EDDSA
+      HAVE_ECC HAVE_ECC_WEIERSTRASS HAVE_SECP256K1_CURVE HAVE_SECP521R1_CURVE HAVE_ECDSA HAVE_EDDSA
       API_LEVEL=26 OS_IO_SEPH_BUFFER_SIZE=272 IO_USB_MAX_ENDPOINTS=6
       BIP32_PUBKEY_VERSION=0x043587CF BIP44_COIN_TYPE=1
       COIN_P2PKH_VERSION=111 COIN_P2SH_VERSION=196
@@ -228,6 +228,8 @@ if(SPECULOS AND SPECULOS_SRC)
       ../src/handler/lib
       ../src/handler/sign_psbt
       ../src/musig
+      ../src/p2mr
+      ../src/shrincs
       $ENV{BOLOS_SDK}/target/nanos2/include
       $ENV{BOLOS_SDK}/include
       $ENV{BOLOS_SDK}/io/include
@@ -266,6 +268,9 @@ if(SPECULOS AND SPECULOS_SRC)
     ../src/handler/sign_psbt/psbt_fields.c
     ../src/handler/sign_psbt/sign_psbt_cache.c
     ../src/musig/musig.c
+    ../src/p2mr/p2mr.c
+    ../src/p2mr/p521.c
+    ../src/shrincs/shrincs.c
     $ENV{BOLOS_SDK}/lib_standard_app/crypto_helpers.c
   )
   app_apply_real_sdk_config(app_crypto)

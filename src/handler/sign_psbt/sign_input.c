@@ -40,6 +40,7 @@
 #include "preprocess_inputs.h"
 #include "psbt.h"
 #include "psbt_fields.h"
+#include "sign_input_mr.h"
 #include "sign_psbt_cache.h"
 #include "sw.h"
 #include "txhashes.h"
@@ -418,6 +419,7 @@ static bool __attribute__((noinline)) sign_transaction_input(dispatcher_context_
                     input->in_out.scriptPubKey_len,
                     keyexpr_info->is_tapscript ? keyexpr_info->tapleaf_hash : NULL,
                     sighash_byte,
+                    0,  // key_version of BIP-0342
                     sighash))
                 return false;
 
@@ -671,6 +673,11 @@ bool __attribute__((noinline)) sign_transaction(
     signing_state_t *signing_state,
     const uint8_t internal_inputs[static BITVECTOR_REAL_SIZE(MAX_N_INPUTS_CAN_SIGN)]) {
     LOG_PROCESSOR(__FILE__, __LINE__, __func__);
+
+    if (st->account.policy_map->type == TOKEN_MR) {
+        // Pay-to-Merkle-Root policies have keys and signatures of their own kinds
+        return sign_transaction_mr(dc, st, signing_state, internal_inputs);
+    }
 
     bool keyexpr_to_process[MAX_INTERNAL_KEY_EXPRESSIONS] = {0};
     if (!select_keyexprs_to_process(dc, st, -1, keyexpr_to_process)) {

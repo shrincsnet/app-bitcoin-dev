@@ -39,6 +39,7 @@
 #include "handlers.h"
 #include "menu.h"
 #include "merkle.h"
+#include "p2mr.h"
 #include "policy.h"
 #include "sw.h"
 #include "wallet.h"
@@ -100,6 +101,28 @@ __attribute__((noinline)) static void confirm_and_register_wallet(
 
         // Make a sub-buffer for the pubkey info
         buffer_t key_info_buffer = buffer_create(keys_info[cosigner_index], key_info_len);
+
+        if (policy->type == TOKEN_MR) {
+            // The keys of Pay-to-Merkle-Root policies are raw public keys (SHRINCS, P-521 or
+            // secp256k1), told apart by their length. A key is internal if the device derives
+            // it at the path of its key origin; for a SHRINCS key, finding out takes a while.
+            mr_key_info_t mr_key_info;
+            if (0 > parse_mr_key_info(&key_info_buffer, &mr_key_info)) {
+                PRINTF("Incorrect key information for a mr() policy.\n");
+                SEND_SW(dc, SW_INCORRECT_DATA);
+                return;
+            }
+
+            if (mr_is_key_info_internal(mr_scheme_from_key_len(mr_key_info.key_len),
+                                        &mr_key_info,
+                                        master_key_fingerprint)) {
+                keys_type[cosigner_index] = PUBKEY_TYPE_INTERNAL;
+                ++n_internal_keys;
+            } else {
+                keys_type[cosigner_index] = PUBKEY_TYPE_EXTERNAL;
+            }
+            continue;
+        }
 
         policy_map_key_info_t key_info;
         if (parse_policy_map_key_info(&key_info_buffer, &key_info, wallet_header->version) == -1) {
@@ -175,7 +198,21 @@ __attribute__((noinline)) static void confirm_and_register_wallet(
     }
 
     // Make sure not to register policies that we would later be unable to sign for
-    if (!check_policy_is_signable(dc, policy, keys_type)) {
+    if (policy->type == TOKEN_MR) {
+        // The device signs for a key of a mr() policy only if all its public keys are internal
+        uint32_t internal_keys_mask = 0;
+        for (size_t i = 0; i < wallet_header->n_keys; i++) {
+            if (keys_type[i] == PUBKEY_TYPE_INTERNAL) {
+                internal_keys_mask |= (uint32_t) 1 << i;
+            }
+        }
+        if (!mr_tree_has_internal_key(((const policy_node_mr_t *) policy)->tree,
+                                      internal_keys_mask)) {
+            PRINTF("mr() policy with no key that the device can sign for\n");
+            SEND_SW_EC(dc, SW_INCORRECT_DATA, EC_REGISTER_WALLET_POLICY_HAS_NO_INTERNAL_KEY);
+            return;
+        }
+    } else if (!check_policy_is_signable(dc, policy, keys_type)) {
         return;
     }
 
@@ -188,7 +225,9 @@ __attribute__((noinline)) static void confirm_and_register_wallet(
     bool has_cleartext = false;
     descriptor_class_e cleartext_class = DC_OTHER;
 
-    if (cleartext_confusion_score(policy) <= CLEARTEXT_MAX_CONFUSION_SCORE) {
+    // (there is no cleartext rendering of mr() policies)
+    if (policy->type != TOKEN_MR &&
+        cleartext_confusion_score(policy) <= CLEARTEXT_MAX_CONFUSION_SCORE) {
         int rc = cleartext_encode(policy,
                                   NULL,
                                   cleartext_lines,
@@ -328,7 +367,7 @@ void handler_register_wallet(dispatcher_context_t *dc, uint8_t protocol_version)
 
 static bool is_policy_acceptable(const policy_node_t *policy) {
     return policy->type == TOKEN_PKH || policy->type == TOKEN_WPKH || policy->type == TOKEN_SH ||
-           policy->type == TOKEN_WSH || policy->type == TOKEN_TR;
+           policy->type == TOKEN_WSH || policy->type == TOKEN_TR || policy->type == TOKEN_MR;
 }
 
 static bool is_policy_name_acceptable(const char *name, size_t name_len) {

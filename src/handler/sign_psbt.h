@@ -53,6 +53,8 @@ typedef struct {
     bool has_sighash_type;
     bool has_required_time_locktime;    // PSBT_IN_REQUIRED_TIME_LOCKTIME (0x11)
     bool has_required_height_locktime;  // PSBT_IN_REQUIRED_HEIGHT_LOCKTIME (0x12)
+    // true if the input has a Pay-to-Merkle-Root leaf script (a proprietary field)
+    bool has_mr_leaf_script;
 
     uint64_t prevout_amount;  // the value of the prevout of the current input
 
@@ -161,6 +163,10 @@ typedef struct {
 
     unsigned int n_internal_key_expressions;
     keyexpr_info_t internal_key_expressions[MAX_INTERNAL_KEY_EXPRESSIONS];
+
+    // Only for Pay-to-Merkle-Root (mr) policies, which have no key expressions:
+    uint8_t mr_script[34];           // the scriptPubKey of the wallet policy (it has only one)
+    uint32_t mr_internal_keys_mask;  // bit i is set if the i-th key information is internal
 } account_ctx_t;
 
 typedef struct {

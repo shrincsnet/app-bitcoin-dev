@@ -211,6 +211,9 @@ static bool format_default_account_label(int bip44_purpose,
         case 86:
             type = "Taproot";
             break;
+        case 360:
+            type = "P2MR";  // Pay-to-Merkle-Root prototype
+            break;
         default:
             return false;
     }
@@ -262,7 +265,8 @@ bool __attribute__((noinline)) display_transaction(
     // non-witness-utxo.
     // Otherwise a malicious host could forge them via an unverified witness-utxo while the
     // transaction stays valid (the external party signs with the real one).
-    bool signing_taproot = (get_policy_segwit_version(st->account.policy_map) == 1);
+    // (Pay-to-Merkle-Root inputs, of segwit version 2, sign the same message as taproot ones)
+    bool signing_taproot = (get_policy_segwit_version(st->account.policy_map) >= 1);
     bool external_amounts_committed =
         !st->sighash_inputs_open && (signing_taproot || !st->external_amount_unverified);
 
