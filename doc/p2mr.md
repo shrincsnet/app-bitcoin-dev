@@ -108,14 +108,15 @@ signature message followed by the signatures before it:
 
     secp_sig    = BIP340(sighash)                                  (64 bytes)
     p521_sig    = P521Schnorr(sighash ‖ secp_sig)                  (132 bytes)
-    shrincs_sig = SHRINCS(sighash ‖ secp_sig ‖ p521_sig)           (5777 bytes; stateless)
+    shrincs_sig = SHRINCS(sighash ‖ secp_sig ‖ p521_sig)           (5777 bytes stateless, 548 to 789 stateful)
     signature   = secp_sig ‖ p521_sig ‖ shrincs_sig ‖ hash_type
 
 `sighash` is the BIP-341 signature message with the BIP-342 extension, with the `key_version` of
 the table above. The hash type is the one of `PSBT_IN_SIGHASH_TYPE` (`SIGHASH_DEFAULT` if
 missing). For the PQC leaf version it is always appended and it cannot be 0: `SIGHASH_ALL` is
 used instead of `SIGHASH_DEFAULT`. For the ECC leaf version it is appended only if it is not
-`SIGHASH_DEFAULT`. SHRINCS signatures are always stateless.
+`SIGHASH_DEFAULT`. SHRINCS signatures are stateless, unless the user has enabled stateful
+signing for the key: see [Stateful SHRINCS signatures](#stateful-shrincs-signatures-mr_shrincs_state-ins-0x07).
 
 A signature does not fit in a response, so it is yielded in parts:
 
@@ -126,10 +127,55 @@ where the tags, the input index and the signature length are varints, and `len` 
 parts of a signature are consecutive. The Python client returns each signature as an
 `MrSignature`, and `MrPolicy.witness()` makes the witness of a spend.
 
-BIP-322 messages are signed like transactions, with the same fields.
+BIP-322 messages are signed like transactions, with the same fields; their SHRINCS signatures
+are always stateless.
 
 During the key generation and the signatures of SHRINCS, the device processes its events from
 time to time, so that it shows its "Processing..." screen instead of looking frozen.
+
+## Stateful SHRINCS signatures, MR_SHRINCS_STATE (INS 0x07)
+
+A SHRINCS key can sign in two ways, and a verifier accepts both. A *stateless* signature needs
+nothing but the key; it is 5777 bytes and takes the device a minute and a half. A *stateful*
+signature is made with a one-time key, a leaf of the stateful tree of the SHRINCS key: it is 548
+bytes for the first one and 16 or 17 bytes more for each of the next ones, up to 789, and takes
+a fraction of the time. The tree of the keys of the device (unbalanced, of depth 16) has 17 leaves, so a key
+makes 17 stateful signatures in its life; after that, it signs stateless.
+
+The leaf is chosen by a counter of the stateful signatures that the key has made. **Two
+signatures made with the same counter let anyone forge signatures of the key**, and the device
+cannot know by itself that a counter was never used: the same seed may be in another device, and
+the storage of the app is erased when the app is deleted or updated. So:
+
+- A key signs stateful only after the user has enabled it on the screen of the device, which
+  asks to confirm that no other device and no earlier installation of the app has made stateful
+  signatures with the key. Do not enable a key again after reinstalling the app, or on a second
+  device with the same seed: such a key must sign stateless.
+- The counter is kept in the persistent storage of the app. It is recorded as used, and read
+  back, before the device signs with it: a signature that is interrupted loses its leaf.
+- A key with no record, with a record that fails its check, or with no leaf left signs
+  stateless. The host cannot choose the counter, nor ask for a stateful signature.
+- Each signature of a transaction by the key takes one leaf: a transaction with three inputs
+  takes three. The signature of a message never takes one.
+- The app keeps the records of four keys, and never deletes one.
+
+`MR_SHRINCS_STATE` gets the state of a key, and enables it:
+
+| Request | Length | |
+|---|---|---|
+| `action` | 1 | `0x00` get the state; `0x01` enable stateful signing, then get the state |
+| `n` | 1 | number of steps of the path |
+| `path` | 4·n | must be `m/360'/coin_type'/account'/0'`, with `account` at most 100 |
+
+| Response | Length | |
+|---|---|---|
+| `status` | 1 | `0x00` not enabled; `0x01` enabled; `0x02` the record is damaged |
+| `counter` | 4 | the stateful signatures that the key has made |
+| `capacity` | 4 | the stateful signatures that the key can make in all (17) |
+
+Enabling a key that is enabled changes nothing and asks nothing. The status word is `0x6985` if
+the user refuses, and `0xB007` if the key cannot be enabled (a record is damaged, or there is no
+room for a new one). In the Python client: `client.mr_shrincs_state(path, enable=False)`.
 
 ## Building and testing
 
@@ -193,6 +239,9 @@ environment so that the client library sees the version of the app), in the same
     p2mr_demo.py --shape hybrid_secp256k1_and_ecc --auto-approve spend --leaf 0 --broadcast
 
 `--leaf 0` is the leaf of the PQC leaf version, `--leaf 1` the one of the ECC leaf version.
+`p2mr_demo.py stateful` shows the state of the stateful signatures of the SHRINCS key of the
+account, and `p2mr_demo.py stateful --enable` asks the device to enable them (read the section
+above first); the spends through `--leaf 0` are then stateful while the key has leaves left.
 `spend --txid <txid>` looks for the coins in a transaction instead of asking the explorer for
 those of the address. Without `--auto-approve`, approve on the device (or with the buttons that
 the emulator serves on its API port).
