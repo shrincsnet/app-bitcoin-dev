@@ -251,6 +251,20 @@ void ui_prepare_authorize_wallet_spend(const char *wallet_name,
     prepare_tx_summary(state, summary);
 }
 
+bool ui_confirm_mr_stateful_signing(dispatcher_context_t *context, const char *bip32_path_str) {
+#ifdef HAVE_AUTOAPPROVE_FOR_PERF_TESTS
+    return true;
+#endif
+
+    ui_path_and_pubkey_state_t *state = (ui_path_and_pubkey_state_t *) &g_ui_state;
+
+    copy_ui_string(state->bip32_path_str, bip32_path_str, sizeof(state->bip32_path_str));
+
+    ui_display_mr_stateful_signing_flow();
+
+    return io_ui_process(context);
+}
+
 bool ui_warn_external_inputs(dispatcher_context_t *context) {
 #ifdef HAVE_AUTOAPPROVE_FOR_PERF_TESTS
     return true;

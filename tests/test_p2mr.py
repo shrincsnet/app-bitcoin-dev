@@ -16,7 +16,7 @@ import pytest
 
 from ledger_bitcoin import WalletPolicy
 from ledger_bitcoin import p2mr as mr
-from ledger_bitcoin.exception.errors import IncorrectDataError, NotSupportedError
+from ledger_bitcoin.exception.errors import DenyError, IncorrectDataError, NotSupportedError
 from ledger_bitcoin.exception.device_exception import DeviceException
 
 from ragger.error import ExceptionRAPDU
@@ -24,6 +24,7 @@ from ragger.firmware import Firmware
 from ragger.navigator import Navigator
 
 from ragger_bitcoin import RaggerClient
+from ragger_bitcoin.ragger_instructions import Instructions
 
 from test_utils import SpeculosGlobals
 from test_utils import p2mr_reference as ref
@@ -190,9 +191,13 @@ def test_mr_invalid_templates(client: RaggerClient, keys: ref.DeviceKeys, specul
 def sign_and_verify(client: RaggerClient, navigator: Navigator, firmware: Firmware, test_name: str,
                     wallet: WalletPolicy, wallet_hmac: Optional[bytes], psbt,
                     expected: Sequence[Tuple[int, int, int]], *, expected_hash_type: Optional[int] = None,
-                    self_transfer: bool = False) -> List[Tuple[int, mr.MrSignature]]:
+                    self_transfer: bool = False,
+                    shrincs_sizes: Optional[Sequence[int]] = None) -> List[Tuple[int, mr.MrSignature]]:
     """Signs the PSBT, verifies the signatures with the reference implementation, and checks that
-    the device signed for exactly the expected (input index, leaf index, key index in the leaf)."""
+    the device signed for exactly the expected (input index, leaf index, key index in the leaf).
+
+    The SHRINCS signatures must be stateless, unless `shrincs_sizes` has the size of each one,
+    in the order that the device returns them."""
     policy = mr.MrPolicy(wallet.descriptor_template, wallet.keys_info)
     if self_transfer:
         instructions = sign_psbt_instruction_approve_selftransfer(firmware)
@@ -202,7 +207,7 @@ def sign_and_verify(client: RaggerClient, navigator: Navigator, firmware: Firmwa
                                                      has_spend_from_wallet=wallet_hmac is not None)
     result = client.sign_psbt(psbt, wallet, wallet_hmac, navigator, instructions=instructions,
                               testname=test_name)
-    assert ref.signed_keys(policy, psbt, result, expected_hash_type) == sorted(expected)
+    assert ref.signed_keys(policy, psbt, result, expected_hash_type, shrincs_sizes) == sorted(expected)
     return result
 
 
@@ -381,3 +386,157 @@ def test_sign_message_bip322(navigator: Navigator, firmware: Firmware, mr_client
                                  instructions=bip322_instruction_approve(firmware, save_screenshot=False),
                                  testname=test_name)
     assert ref.signed_keys(policy, psbt, result) == [(0, 0, 0), (0, 1, 0)]
+
+
+# ---------------------------------------------------------------------------------------------
+# Stateful SHRINCS signatures: only for the keys that the user has enabled on the device
+# ---------------------------------------------------------------------------------------------
+
+# The sizes of the stateful signatures of a key, from its first one to its last one
+STATEFUL_SIZES = [mr.shrincs_stateful_signature_size(counter) for counter in range(mr.SHRINCS_SF_CAPACITY)]
+
+NOT_ENABLED = mr.ShrincsState(mr.SHRINCS_STATE_DISABLED, 0, mr.SHRINCS_SF_CAPACITY)
+
+
+def enabled(counter: int) -> mr.ShrincsState:
+    return mr.ShrincsState(mr.SHRINCS_STATE_ENABLED, counter, mr.SHRINCS_SF_CAPACITY)
+
+
+def stateful_instruction(firmware: Firmware, approve: bool) -> Instructions:
+    """The navigation of the confirmation to enable stateful signing."""
+    instructions = Instructions(firmware)
+    if firmware.name.startswith("nano"):
+        instructions.new_request("Approve" if approve else "Reject", save_screenshot=False)
+    elif approve:
+        instructions.choice_confirm(save_screenshot=False)
+        instructions.status_dismiss("enabled", save_screenshot=False)
+    else:
+        pytest.skip()
+    return instructions
+
+
+def enable_stateful(client: RaggerClient, navigator: Navigator, firmware: Firmware, test_name: str,
+                    keys: ref.DeviceKeys, account: int = 0) -> str:
+    """Enables stateful signing for the SHRINCS key of an account; returns the path of the key."""
+    warm_up(client, keys, account)
+    path = keys.path(SHRINCS, account)
+    state = client.mr_shrincs_state(path, True, navigator, instructions=stateful_instruction(firmware, True),
+                                    testname=test_name)
+    assert state == enabled(0)
+    return path
+
+
+def test_stateful_signature_sizes():
+    # 548 bytes for the first one, 16 more for each level of the tree, and the last two leaves are
+    # at the same depth
+    assert STATEFUL_SIZES[0] == 548 and STATEFUL_SIZES[-2] == STATEFUL_SIZES[-1] == 789
+    assert len(STATEFUL_SIZES) == 17 and max(STATEFUL_SIZES) < mr.SHRINCS_STATELESS_SIGNATURE_SIZE
+    with pytest.raises(ValueError):
+        mr.shrincs_stateful_signature_size(mr.SHRINCS_SF_CAPACITY)
+
+
+def test_shrincs_state_not_enabled(client: RaggerClient, keys: ref.DeviceKeys):
+    # no key signs stateful unless the user has enabled it
+    state = client.mr_shrincs_state(keys.path(SHRINCS))
+    assert state == NOT_ENABLED
+    assert not state.signs_stateful and state.next_signature_size() == mr.SHRINCS_STATELESS_SIGNATURE_SIZE
+
+
+def test_shrincs_state_unsafe_path(client: RaggerClient):
+    # only the SHRINCS keys of the standard paths
+    for path in ["m/360'/1'/0'", "m/360'/1'/0'/0", "m/86'/1'/0'/0'", "m/360'/0'/0'/0'", "m/360'/1'/101'/0'",
+                 "m/360'/1'/0'/1'", "m/360'/1'/0'/2'", "m/360'/1'/0'/0'/0'"]:
+        for enable in (False, True):
+            with pytest.raises(ExceptionRAPDU) as e:
+                client.mr_shrincs_state(path, enable)
+            assert DeviceException.exc.get(e.value.status) == NotSupportedError
+
+
+def test_shrincs_state_enable_rejected(navigator: Navigator, firmware: Firmware, mr_client: RaggerClient,
+                                       test_name: str, keys: ref.DeviceKeys):
+    warm_up(mr_client, keys)
+    path = keys.path(SHRINCS)
+    with pytest.raises(ExceptionRAPDU) as e:
+        mr_client.mr_shrincs_state(path, True, navigator, instructions=stateful_instruction(firmware, False),
+                                   testname=test_name)
+    assert DeviceException.exc.get(e.value.status) == DenyError
+    assert mr_client.mr_shrincs_state(path) == NOT_ENABLED
+
+
+def test_sign_psbt_stateful(navigator: Navigator, firmware: Firmware, mr_client: RaggerClient, test_name: str,
+                            keys: ref.DeviceKeys, speculos_globals: SpeculosGlobals):
+    fingerprint = speculos_globals.master_key_fingerprint
+    path = enable_stateful(mr_client, navigator, firmware, test_name, keys)
+
+    # enabling again asks nothing, and does not start the counter again
+    assert mr_client.mr_shrincs_state(path, True) == enabled(0)
+
+    # The first stateful signature of the key
+    wallet = standard_wallet(keys, fingerprint, "shrincs_only")
+    policy = mr.MrPolicy(wallet.descriptor_template, wallet.keys_info)
+    psbt = ref.make_psbt(policy, [100_000], [(EXTERNAL_SCRIPT, 60_000), (policy.script_pubkey(), 39_000)])
+    result = sign_and_verify(mr_client, navigator, firmware, test_name, wallet, None, psbt, [(0, 0, 0)],
+                             shrincs_sizes=[STATEFUL_SIZES[0]])
+    assert len(result[0][1].signature) == 548 + 1
+    assert mr_client.mr_shrincs_state(path) == enabled(1)
+    assert mr_client.mr_shrincs_state(path, True) == enabled(1)
+
+    # The same key, in a hybrid key of another policy, signs with its next leaf; the ECC leaf
+    # takes none
+    wallet = standard_wallet(keys, fingerprint, "hybrid_secp256k1_and_ecc")
+    policy = mr.MrPolicy(wallet.descriptor_template, wallet.keys_info)
+    psbt = ref.make_psbt(policy, [100_000], [(EXTERNAL_SCRIPT, 60_000), (policy.script_pubkey(), 39_000)])
+    sign_and_verify(mr_client, navigator, firmware, test_name, wallet, None, psbt, [(0, 0, 0), (0, 1, 0)],
+                    shrincs_sizes=[STATEFUL_SIZES[1]])
+    assert mr_client.mr_shrincs_state(path) == enabled(2)
+
+    # The key of another account is not enabled: it signs stateless
+    warm_up(mr_client, keys, 1)
+    wallet = standard_wallet(keys, fingerprint, "shrincs_only", 1)
+    policy = mr.MrPolicy(wallet.descriptor_template, wallet.keys_info)
+    psbt = ref.make_psbt(policy, [100_000], [(EXTERNAL_SCRIPT, 60_000), (policy.script_pubkey(), 39_000)])
+    sign_and_verify(mr_client, navigator, firmware, test_name, wallet, None, psbt, [(0, 0, 0)])
+    assert mr_client.mr_shrincs_state(keys.path(SHRINCS, 1)) == NOT_ENABLED
+    assert mr_client.mr_shrincs_state(path) == enabled(2)
+
+
+def test_sign_psbt_stateful_until_no_leaf_is_left(navigator: Navigator, firmware: Firmware,
+                                                  mr_client: RaggerClient, test_name: str, keys: ref.DeviceKeys,
+                                                  speculos_globals: SpeculosGlobals):
+    # One input more than the key has leaves: each input takes a leaf, each stateful signature is
+    # a little larger than the one before, and the last input gets a stateless signature.
+    path = enable_stateful(mr_client, navigator, firmware, test_name, keys)
+    wallet = standard_wallet(keys, speculos_globals.master_key_fingerprint, "shrincs_only")
+    policy = mr.MrPolicy(wallet.descriptor_template, wallet.keys_info)
+
+    n_inputs = mr.SHRINCS_SF_CAPACITY + 1
+    psbt = ref.make_psbt(policy, [10_000] * n_inputs,
+                         [(EXTERNAL_SCRIPT, 100_000), (policy.script_pubkey(), 70_000)])
+    sign_and_verify(mr_client, navigator, firmware, test_name, wallet, None, psbt,
+                    [(i, 0, 0) for i in range(n_inputs)],
+                    shrincs_sizes=STATEFUL_SIZES + [mr.SHRINCS_STATELESS_SIGNATURE_SIZE])
+
+    state = mr_client.mr_shrincs_state(path)
+    assert state == enabled(mr.SHRINCS_SF_CAPACITY)
+    assert not state.signs_stateful and state.next_signature_size() == mr.SHRINCS_STATELESS_SIGNATURE_SIZE
+
+    # and stateless from then on
+    psbt = ref.make_psbt(policy, [100_000], [(EXTERNAL_SCRIPT, 60_000), (policy.script_pubkey(), 39_000)])
+    sign_and_verify(mr_client, navigator, firmware, test_name, wallet, None, psbt, [(0, 0, 0)])
+    assert mr_client.mr_shrincs_state(path) == enabled(mr.SHRINCS_SF_CAPACITY)
+
+
+def test_sign_message_bip322_is_stateless(navigator: Navigator, firmware: Firmware, mr_client: RaggerClient,
+                                          test_name: str, keys: ref.DeviceKeys,
+                                          speculos_globals: SpeculosGlobals):
+    # The signature of a message does not take a leaf, even when the key signs stateful
+    path = enable_stateful(mr_client, navigator, firmware, test_name, keys)
+    wallet = standard_wallet(keys, speculos_globals.master_key_fingerprint, "shrincs_only")
+    policy = mr.MrPolicy(wallet.descriptor_template, wallet.keys_info)
+
+    psbt = ref.make_bip322_psbt(policy, b"Hello P2MR")
+    result = mr_client.sign_psbt(psbt, wallet, None, navigator,
+                                 instructions=bip322_instruction_approve(firmware, save_screenshot=False),
+                                 testname=test_name)
+    assert ref.signed_keys(policy, psbt, result) == [(0, 0, 0)]
+    assert mr_client.mr_shrincs_state(path) == enabled(0)

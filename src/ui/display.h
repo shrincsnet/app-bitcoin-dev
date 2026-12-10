@@ -205,6 +205,13 @@ bool ui_display_pubkey(dispatcher_context_t *context,
                        const char *bip32_path_str,
                        const char *pubkey);
 
+/**
+ * Pay-to-Merkle-Root prototype: displays the derivation path of a SHRINCS key, and asks the
+ * confirmation to enable its stateful signatures, which is only safe if no other device and no
+ * earlier installation of the app has made stateful signatures with the key.
+ */
+bool ui_confirm_mr_stateful_signing(dispatcher_context_t *context, const char *bip32_path_str);
+
 bool ui_display_message_and_confirm(dispatcher_context_t *context,
                                     const char *path_str,
                                     const char *message,
@@ -289,6 +296,8 @@ void set_ux_flow_response(bool approved);
  * TODO: to merge display.c and display_nbgl.c
  */
 void ui_display_pubkey_flow(void);
+
+void ui_display_mr_stateful_signing_flow(void);
 
 void ui_sign_message_and_confirm_flow(bool is_hash);
 

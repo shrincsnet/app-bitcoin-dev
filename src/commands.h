@@ -9,7 +9,8 @@ typedef enum {
     GET_WALLET_ADDRESS = 0x03,
     SIGN_PSBT = 0x04,
     GET_MASTER_FINGERPRINT = 0x05,
-    GET_MR_PUBKEY = 0x06,  // Pay-to-Merkle-Root prototype, see get_mr_pubkey.c
+    GET_MR_PUBKEY = 0x06,     // Pay-to-Merkle-Root prototype, see get_mr_pubkey.c
+    MR_SHRINCS_STATE = 0x07,  // Pay-to-Merkle-Root prototype, see mr_shrincs_state.c
     SIGN_MESSAGE = 0x10,
 } command_e;
 

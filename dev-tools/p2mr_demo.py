@@ -25,8 +25,10 @@ m/360'/1'/account'/{0',1',2'} (SHRINCS, P-521, secp256k1):
     pqc_and_ecc_secp256k1       mr({pk_mr(shrincs(@0)),pk_mr(p521(@1,@2))})
     hybrid_secp256k1_and_ecc    mr({pk_mr(hybrid(@0,@1,@2)),pk_mr(p521(@1,@2))})
 
-Leaf 0 is the one of the PQC leaf version (a stateless SHRINCS signature of 5777 bytes, which
-takes the device a while), leaf 1 the one of the ECC leaf version.
+Leaf 0 is the one of the PQC leaf version, leaf 1 the one of the ECC leaf version. The SHRINCS
+signature of leaf 0 is stateless (5777 bytes, which takes the device a while) unless stateful
+signing is enabled for the SHRINCS key of the account: see the `stateful` command. A key makes 17
+stateful signatures, of 548 to 789 bytes, then stateless ones again.
 
 With --auto-approve, the screens of the emulator are approved through its REST API; without it,
 approve them yourself (the emulator serves its screen and buttons at --speculos-url).
@@ -45,6 +47,7 @@ import urllib.request
 from typing import List, Optional, Sequence, Tuple
 
 from ledger_bitcoin import Chain, TransportClient, WalletPolicy, createClient
+from ledger_bitcoin.exception.errors import InsNotSupportedError
 from ledger_bitcoin import p2mr as mr
 from ledger_bitcoin import segwit_addr
 from ledger_bitcoin.psbt import PSBT, PartiallySignedInput, PartiallySignedOutput
@@ -62,8 +65,8 @@ SHAPES = {
 }
 SCHEMES = [mr.SCHEME_SHRINCS, mr.SCHEME_P521, mr.SCHEME_SECP256K1]
 
-SHRINCS_STATELESS_SIGNATURE_SIZE = 5777
 DUST = 1000
+MAX_FEE_RATE = 10  # sat/vB, unless --fee-rate says otherwise
 
 
 def http(url: str, data: Optional[bytes] = None, content_type: Optional[str] = None) -> bytes:
@@ -138,6 +141,7 @@ class Demo:
         self.fingerprint = self.client.get_master_fingerprint()
 
         template, n_keys = SHAPES[args.shape]
+        self.shrincs_path = f"m/{mr.BIP44_PURPOSE}'/1'/{args.account}'/{mr.KEY_PATH_INDEXES[mr.SCHEME_SHRINCS]}'"
         keys_info = []
         for scheme in SCHEMES[:n_keys]:
             path = f"m/{mr.BIP44_PURPOSE}'/1'/{args.account}'/{mr.KEY_PATH_INDEXES[scheme]}'"
@@ -204,14 +208,57 @@ class Demo:
             print(f"  {utxo['txid']}:{utxo['vout']}  {utxo['value']} sats  ({status})")
         print(f"Total: {sum(utxo['value'] for utxo in utxos)} sats in {len(utxos)} outputs")
 
-    def witness_sizes(self, leaf_index: int) -> List[int]:
-        """The sizes of the items of the witness of a spend through a leaf."""
+    def shrincs_state(self, enable: bool = False) -> Optional[mr.ShrincsState]:
+        """The state of the stateful signatures of the SHRINCS key of the account, or None if the
+        app on the device does not have them."""
+        try:
+            with self.approving():
+                return self.client.mr_shrincs_state(self.shrincs_path, enable)
+        except InsNotSupportedError:
+            return None
+
+    def cmd_stateful(self) -> None:
+        if self.args.enable:
+            print("Stateful signing must only be enabled for a key that no other device, and no earlier\n"
+                  "installation of the app, has made stateful signatures with: two signatures made with\n"
+                  "the same counter break the key. Review and approve on the device...")
+        state = self.shrincs_state(self.args.enable)
+        if state is None:
+            raise SystemExit("The app on the device does not make stateful signatures")
+        status = {mr.SHRINCS_STATE_DISABLED: "not enabled: the key signs stateless",
+                  mr.SHRINCS_STATE_ENABLED: "enabled",
+                  mr.SHRINCS_STATE_DAMAGED: "the record is damaged: the key signs stateless"}[state.status]
+        print(f"Stateful signatures of the SHRINCS key at {self.shrincs_path}: {status}")
+        if state.status == mr.SHRINCS_STATE_ENABLED:
+            print(f"  {state.counter} of {state.capacity} made")
+            if state.signs_stateful:
+                print(f"  the next one is of {state.next_signature_size()} bytes")
+            else:
+                print("  none left: the key signs stateless")
+
+    def witness_sizes(self, leaf_index: int, n_inputs: int) -> Tuple[List[List[int]], List[str]]:
+        """The sizes of the items of the witness of each input of a spend through a leaf, and the
+        kind of SHRINCS signature expected in each ("stateful" or "stateless"; none for an ECC
+        leaf). Each stateful signature is a little larger than the one before."""
         info = self.policy.leaves()[leaf_index]
         key = info.leaf.keys[0]
-        size = (mr.SECP256K1_SIGNATURE_SIZE if key.schemes & mr.SCHEME_SECP256K1 else 0) + \
-            (mr.P521_SIGNATURE_SIZE if key.schemes & mr.SCHEME_P521 else 0) + \
-            (SHRINCS_STATELESS_SIGNATURE_SIZE + 1 if key.is_pqc else 0)
-        return [size, len(info.script), len(info.control_block)]
+        ecc_size = (mr.SECP256K1_SIGNATURE_SIZE if key.schemes & mr.SCHEME_SECP256K1 else 0) + \
+            (mr.P521_SIGNATURE_SIZE if key.schemes & mr.SCHEME_P521 else 0)
+        if not key.is_pqc:
+            return [[ecc_size, len(info.script), len(info.control_block)]] * n_inputs, []
+
+        state = self.shrincs_state()
+        sizes, kinds = [], []
+        for i in range(n_inputs):
+            if state is not None and state.status == mr.SHRINCS_STATE_ENABLED and \
+                    state.counter + i < state.capacity:
+                shrincs_size = mr.shrincs_stateful_signature_size(state.counter + i)
+                kinds.append("stateful")
+            else:
+                shrincs_size = mr.SHRINCS_STATELESS_SIGNATURE_SIZE
+                kinds.append("stateless")
+            sizes.append([ecc_size + shrincs_size + 1, len(info.script), len(info.control_block)])
+        return sizes, kinds
 
     def make_tx(self, utxos: Sequence[dict], outputs: Sequence[Tuple[bytes, int]]) -> CTransaction:
         tx = CTransaction()
@@ -236,12 +283,18 @@ class Demo:
             to_script = self.policy.script_pubkey()
 
         # The fee, from the size of the transaction with a witness of the size of the real one
-        fee_rate = max(1, json.loads(http(f"{EXPLORER_API}/v1/fees/recommended")).get("fastestFee", 1))
-        sizes = self.witness_sizes(self.args.leaf)
+        fee_rate = self.args.fee_rate
+        if fee_rate is None:
+            # the estimate of the explorer can jump on a network with few transactions
+            recommended = max(1, json.loads(http(f"{EXPLORER_API}/v1/fees/recommended")).get("fastestFee", 1))
+            fee_rate = min(recommended, MAX_FEE_RATE)
+            if recommended > MAX_FEE_RATE:
+                print(f"The explorer recommends {recommended} sat/vB: using {MAX_FEE_RATE} (see --fee-rate)")
+        sizes, shrincs_kinds = self.witness_sizes(self.args.leaf, len(utxos))
         tx = self.make_tx(utxos, [(to_script, 0), (self.policy.script_pubkey(), 0)])
-        for _ in utxos:
+        for input_sizes in sizes:
             witness = CTxInWitness()
-            witness.scriptWitness.stack = [bytes(size) for size in sizes]
+            witness.scriptWitness.stack = [bytes(size) for size in input_sizes]
             tx.wit.vtxinwit.append(witness)
         weight = 3 * len(tx.serialize_without_witness()) + len(tx.serialize_with_witness())
         fee = fee_rate * ((weight + 3) // 4)
@@ -271,6 +324,8 @@ class Demo:
         print(f"Spending {len(utxos)} outputs ({total} sats) through leaf {self.args.leaf} "
               f"(version {info.leaf_version:#04x}): {amount} sats to "
               f"{self.args.to or 'the same address'}, fee {fee} sats ({fee_rate} sat/vB)")
+        if shrincs_kinds:
+            print(f"  SHRINCS signatures expected: {', '.join(shrincs_kinds)}")
         print("Review and approve the transaction on the device...")
         start = time.time()
         with self.approving():
@@ -308,11 +363,14 @@ def main() -> None:
     commands.add_parser("fund").add_argument("--sats", type=int, default=100_000)
     txid_help = "look for the coins of the address in this transaction (can be repeated)"
     commands.add_parser("utxos").add_argument("--txid", action="append", help=txid_help)
+    commands.add_parser("stateful", help="the state of the stateful signatures of the SHRINCS key").add_argument(
+        "--enable", action="store_true", help="ask the device to enable them")
     spend = commands.add_parser("spend")
     spend.add_argument("--txid", action="append", help=txid_help)
     spend.add_argument("--leaf", type=int, choices=[0, 1], required=True)
     spend.add_argument("--to", help="the address to pay (default: the address of the account)")
     spend.add_argument("--sats", type=int, help="the amount to pay (default: everything)")
+    spend.add_argument("--fee-rate", type=int, help=f"in sat/vB (default: the explorer's estimate, at most {MAX_FEE_RATE})")
     spend.add_argument("--broadcast", action="store_true")
     args = parser.parse_args()
 

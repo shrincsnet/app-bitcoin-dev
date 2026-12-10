@@ -494,6 +494,28 @@ void ui_display_pubkey_flow(void) {
                             status_operation_callback);
 }
 
+// Pay-to-Merkle-Root prototype: the user states that the key never signed stateful elsewhere
+void ui_display_mr_stateful_signing_flow(void) {
+    reset_flow_state();
+
+    confirmed_status = "Stateful signing\nenabled";
+    rejected_status = "Stateful signing\nrejected";
+
+    pairs[0] = (nbgl_layoutTagValue_t) {.item = "SHRINCS key",
+                                        .value = g_ui_state.path_and_pubkey.bip32_path_str};
+    pairs[1] = (nbgl_layoutTagValue_t) {
+        .item = "Only if",
+        .value = "no other device or earlier install signed stateful with this key"};
+
+    nbgl_useCaseReviewLight(TYPE_OPERATION,
+                            make_pair_list(2, false),
+                            &ICON_APP_ACTION,
+                            "Stateful SHRINCS\nsigning",
+                            NULL,
+                            "Approve stateful signing",
+                            status_operation_callback);
+}
+
 void ui_display_receive_in_wallet_flow(void) {
     reset_flow_state();
 

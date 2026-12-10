@@ -41,6 +41,7 @@
 #include "psbt.h"
 #include "psbt_fields.h"
 #include "shrincs.h"
+#include "shrincs_state.h"
 #include "sw.h"
 #include "txhashes.h"
 
@@ -296,35 +297,53 @@ static bool __attribute__((noinline)) mr_sign_p521(const mr_key_info_t *key_info
 }
 
 /**
- * Computes the stateless SHRINCS signature of a message with the SHRINCS key derived at a BIP-32
- * path, writing it to the stream of the signature as it is computed.
+ * Computes the SHRINCS signature of a message with the SHRINCS key derived at a BIP-32 path,
+ * writing it to the stream of the signature as it is computed: the stateful signature for the
+ * counter state_ctr if stateful is true, the stateless signature otherwise.
+ *
+ * A counter must come from mr_shrincs_state_take_counter, which never gives the same one twice.
  */
 static bool __attribute__((noinline)) mr_sign_shrincs(const mr_key_info_t *key_info,
                                                       const uint8_t *msg,
                                                       size_t msg_len,
+                                                      bool stateful,
+                                                      uint32_t state_ctr,
                                                       mr_signature_stream_t *stream) {
     uint8_t seed[MR_SHRINCS_SEED_SIZE];
-    bool success = false;
+    int ret = -1;
 
     // The public key is the one of the wallet policy; it was checked that the device derives it
     // at this path (and signing fails if it does not belong to the seed).
     unsigned int n_ticks = 0;
     if (0 == mr_derive_shrincs_seed(key_info->master_key_derivation,
                                     key_info->master_key_derivation_len,
-                                    seed) &&
-        SHRINCS_OK == shrincs_sign_stateless(seed,
-                                             key_info->key,
-                                             msg,
-                                             msg_len,
-                                             mr_signature_stream_write,
-                                             stream,
-                                             mr_shrincs_tick,
-                                             &n_ticks)) {
-        success = true;
+                                    seed)) {
+        if (stateful) {
+            ret = shrincs_sign_stateful(seed,
+                                        key_info->key,
+                                        MR_SHRINCS_SF_SHAPE,
+                                        MR_SHRINCS_SF_DEPTH,
+                                        state_ctr,
+                                        msg,
+                                        msg_len,
+                                        mr_signature_stream_write,
+                                        stream,
+                                        mr_shrincs_tick,
+                                        &n_ticks);
+        } else {
+            ret = shrincs_sign_stateless(seed,
+                                         key_info->key,
+                                         msg,
+                                         msg_len,
+                                         mr_signature_stream_write,
+                                         stream,
+                                         mr_shrincs_tick,
+                                         &n_ticks);
+        }
     }
 
     explicit_bzero(seed, sizeof(seed));
-    return success;
+    return ret == SHRINCS_OK;
 }
 
 /**
@@ -339,6 +358,11 @@ static bool __attribute__((noinline)) mr_sign_shrincs(const mr_key_info_t *key_i
  * where the signatures of the schemes that the key does not have are missing. The hash type is
  * always there for the keys of the PQC leaf version, where it cannot be 0; for those of the ECC
  * one, it is there only if it is not SIGHASH_DEFAULT.
+ *
+ * The SHRINCS signature of a transaction is stateful if the user has enabled stateful signing
+ * for the key and the key has leaves left (see shrincs_state.h), and stateless otherwise. That
+ * of a message (BIP-322) is always stateless: a key has few leaves, which are better spent on
+ * transactions, where the size of the signature is paid for.
  */
 static bool __attribute__((noinline)) sign_mr_key(dispatcher_context_t *dc,
                                                   sign_psbt_state_t *st,
@@ -385,9 +409,27 @@ static bool __attribute__((noinline)) sign_mr_key(dispatcher_context_t *dc,
         msg_len += P521_SIGNATURE_SIZE;
     }
 
+    // The counter is taken, which records it as used, only now that nothing but the SHRINCS
+    // signature itself is left to do.
+    bool stateful = false;
+    uint32_t state_ctr = 0;
+    size_t shrincs_sig_len = 0;
+    if (is_pqc) {
+        shrincs_sig_len = MR_SHRINCS_STATELESS_SIG_SIZE;
+        if (!st->bip322.is_message_signing &&
+            mr_shrincs_state_take_counter(key_infos.shrincs.key, &state_ctr)) {
+            size_t len = shrincs_stateful_signature_size(MR_SHRINCS_SF_SHAPE,
+                                                         MR_SHRINCS_SF_DEPTH,
+                                                         state_ctr);
+            if (len > 0) {
+                stateful = true;
+                shrincs_sig_len = len;
+            }
+        }
+    }
+
     const bool has_sighash_byte = is_pqc || sighash_byte != SIGHASH_DEFAULT;
-    size_t signature_len =
-        (msg_len - 32) + (is_pqc ? MR_SHRINCS_STATELESS_SIG_SIZE : 0) + (has_sighash_byte ? 1 : 0);
+    size_t signature_len = (msg_len - 32) + shrincs_sig_len + (has_sighash_byte ? 1 : 0);
 
     mr_signature_stream_t stream;
     if (!mr_signature_stream_begin(&stream,
@@ -407,7 +449,8 @@ static bool __attribute__((noinline)) sign_mr_key(dispatcher_context_t *dc,
         return false;
     }
 
-    if (is_pqc && !mr_sign_shrincs(&key_infos.shrincs, msg, msg_len, &stream)) {
+    if (is_pqc &&
+        !mr_sign_shrincs(&key_infos.shrincs, msg, msg_len, stateful, state_ctr, &stream)) {
         SEND_SW(dc, SW_BAD_STATE);
         return false;
     }

@@ -161,6 +161,15 @@ class RaggerClient(NewClient):
 
         return response
 
+    def mr_shrincs_state(self, path: str, enable: bool = False, navigator: Optional[Navigator] = None,
+                         testname: str = "",
+                         instructions: Instructions = None):
+
+        with self._navigation(navigator, testname, instructions):
+            response = NewClient.mr_shrincs_state(self, path, enable)
+
+        return response
+
     def register_wallet(self, wallet: WalletPolicy, navigator: Optional[Navigator] = None,
                         testname: str = "", instructions: Instructions = None) -> Tuple[bytes, bytes]:
 

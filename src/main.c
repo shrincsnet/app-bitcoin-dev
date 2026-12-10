@@ -85,6 +85,11 @@ const command_descriptor_t COMMAND_DESCRIPTORS[] = {
         .ins = GET_MR_PUBKEY,
         .handler = (command_handler_t)handler_get_mr_pubkey
     },
+    {
+        .cla = CLA_APP,
+        .ins = MR_SHRINCS_STATE,
+        .handler = (command_handler_t)handler_mr_shrincs_state
+    },
 };
 // clang-format on
 

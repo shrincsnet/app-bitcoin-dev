@@ -166,9 +166,13 @@ def verify_signature(policy: mr.MrPolicy,
                      psbt: PSBT,
                      input_index: int,
                      signature: mr.MrSignature,
-                     expected_hash_type: Optional[int] = None) -> Tuple[int, int]:
+                     expected_hash_type: Optional[int] = None,
+                     expected_shrincs_size: int = SHRINCS_STATELESS_SIG_SIZE) -> Tuple[int, int]:
     """Verifies a signature that the device returned for an input, with the verifiers of the
     reference implementation. Returns the index of the leaf and of the key in the leaf.
+
+    The SHRINCS signature of a key of a PQC leaf must have the expected size: that of a stateless
+    signature, unless the test expects a stateful one.
 
     Each scheme of the key must have signed the signature message of the reference implementation
     followed by the signatures of the weaker schemes."""
@@ -188,7 +192,7 @@ def verify_signature(policy: mr.MrPolicy,
     ecc_len = (mr.SECP256K1_SIGNATURE_SIZE if has_secp else 0) + (mr.P521_SIGNATURE_SIZE if has_p521 else 0)
     if key.is_pqc:
         # the hash type is always there, and it is not 0
-        assert len(sig) == ecc_len + SHRINCS_STATELESS_SIG_SIZE + 1, f"Unexpected length: {len(sig)}"
+        assert len(sig) == ecc_len + expected_shrincs_size + 1, f"Unexpected length: {len(sig)}"
         hash_type = sig[-1]
         assert hash_type != 0
         body = sig[:-1]
@@ -231,12 +235,23 @@ def verify_signature(policy: mr.MrPolicy,
 
 
 def signed_keys(policy: mr.MrPolicy, psbt: PSBT, results: List[Tuple[int, mr.MrSignature]],
-                expected_hash_type: Optional[int] = None) -> List[Tuple[int, int, int]]:
+                expected_hash_type: Optional[int] = None,
+                expected_shrincs_sizes: Optional[Sequence[int]] = None) -> List[Tuple[int, int, int]]:
     """Verifies all the signatures that sign_psbt returned; returns the sorted list of the
-    (input index, leaf index, key index in the leaf) that were signed for."""
+    (input index, leaf index, key index in the leaf) that were signed for.
+
+    `expected_shrincs_sizes` has the size of the SHRINCS signature of each signature for a PQC
+    leaf, in the order that the device returned them; without it, all must be stateless."""
+    shrincs_sizes = None if expected_shrincs_sizes is None else list(expected_shrincs_sizes)
     signed = []
     for input_index, signature in results:
         assert isinstance(signature, mr.MrSignature)
-        signed.append((input_index, *verify_signature(policy, psbt, input_index, signature, expected_hash_type)))
+        shrincs_size = SHRINCS_STATELESS_SIG_SIZE
+        # the keys of the PQC leaves are pushed with a byte for their type before the public keys
+        if shrincs_sizes is not None and len(signature.pubkey) in (49, 115, 147):
+            shrincs_size = shrincs_sizes.pop(0)
+        signed.append((input_index, *verify_signature(policy, psbt, input_index, signature, expected_hash_type,
+                                                      shrincs_size)))
     assert len(set(signed)) == len(signed), "Repeated signatures"
+    assert not shrincs_sizes, "Fewer signatures for PQC leaves than expected"
     return sorted(signed)

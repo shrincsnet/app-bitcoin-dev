@@ -6,6 +6,7 @@
 void handler_get_extended_pubkey(dispatcher_context_t *dispatcher_context, uint8_t p2);
 void handler_get_master_fingerprint(dispatcher_context_t *dispatcher_context, uint8_t p2);
 void handler_get_mr_pubkey(dispatcher_context_t *dispatcher_context, uint8_t p2);
+void handler_mr_shrincs_state(dispatcher_context_t *dispatcher_context, uint8_t p2);
 void handler_get_wallet_address(dispatcher_context_t *dispatcher_context, uint8_t p2);
 void handler_register_wallet(dispatcher_context_t *dispatcher_context, uint8_t p2);
 void handler_sign_message(dispatcher_context_t *dispatcher_context, uint8_t p2);

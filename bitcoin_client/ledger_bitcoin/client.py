@@ -18,7 +18,7 @@ from .exception import DeviceException
 from .errors import UnknownDeviceError
 from .merkle import get_merkleized_map_commitment
 from .wallet import WalletPolicy, WalletType
-from .p2mr import MrPolicy, MrSignature, is_mr_descriptor_template
+from .p2mr import MrPolicy, MrSignature, ShrincsState, is_mr_descriptor_template
 from .psbt import PSBT, normalize_psbt
 from ._serialize import deser_compact_size
 
@@ -440,6 +440,26 @@ class NewClient(Client):
             raise DeviceException(error_code=sw, ins=BitcoinInsType.GET_MR_PUBKEY)
 
         return response
+
+    def mr_shrincs_state(self, path: str, enable: bool = False) -> ShrincsState:
+        """Pay-to-Merkle-Root prototype: gets the state of the stateful signatures of the SHRINCS
+        key that the device derives at a path m/360'/coin_type'/account'/0'.
+
+        With `enable`, the device first asks the user to enable them, if they are not. Two
+        stateful signatures made with the same counter break the key, and the device only knows
+        the ones that it made itself, since the app was installed: stateful signing must only
+        be enabled for a key that no other device, and no earlier installation of the app, has
+        made stateful signatures with. A key that is not enabled signs stateless."""
+        sw, response = self._make_request(self.builder.mr_shrincs_state(path, enable))
+
+        if sw != 0x9000:
+            raise DeviceException(error_code=sw, ins=BitcoinInsType.MR_SHRINCS_STATE)
+        if len(response) != 9:
+            raise RuntimeError("Invalid response")
+
+        return ShrincsState(status=response[0],
+                            counter=int.from_bytes(response[1:5], "big"),
+                            capacity=int.from_bytes(response[5:9], "big"))
 
     def _derive_address_for_policy(self, wallet: WalletPolicy, change: bool, address_index: int) -> Optional[str]:
         if is_mr_descriptor_template(wallet.descriptor_template):

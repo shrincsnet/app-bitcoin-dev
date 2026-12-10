@@ -44,6 +44,17 @@ SECP256K1_PUBKEY_SIZE = 32
 
 P521_SIGNATURE_SIZE = 132
 SECP256K1_SIGNATURE_SIZE = 64
+SHRINCS_STATELESS_SIGNATURE_SIZE = 5777
+
+# The stateful tree of the SHRINCS keys of the device: unbalanced, of depth 16. It has 17 leaves,
+# each good for one stateful signature.
+SHRINCS_SF_DEPTH = 16
+SHRINCS_SF_CAPACITY = SHRINCS_SF_DEPTH + 1
+
+# The states of the stateful signatures of a SHRINCS key of the device (MR_SHRINCS_STATE)
+SHRINCS_STATE_DISABLED = 0  # the key signs stateless
+SHRINCS_STATE_ENABLED = 1   # the key signs stateful while it has leaves left
+SHRINCS_STATE_DAMAGED = 2   # the record of the key is damaged: the key signs stateless
 
 # The lengths of the public keys of each scheme
 PUBKEY_SIZES = {
@@ -58,6 +69,38 @@ BIP44_PURPOSE = 360
 KEY_PATH_INDEXES = {SCHEME_SHRINCS: 0, SCHEME_P521: 1, SCHEME_SECP256K1: 2}
 
 OP_PUSHDATA1 = 0x4c
+
+
+@dataclass(frozen=True)
+class ShrincsState:
+    """The state of the stateful signatures of a SHRINCS key of the device."""
+    status: int    # SHRINCS_STATE_DISABLED, SHRINCS_STATE_ENABLED or SHRINCS_STATE_DAMAGED
+    counter: int   # the stateful signatures that the key has made
+    capacity: int  # the stateful signatures that the key can make in all
+
+    @property
+    def signs_stateful(self) -> bool:
+        """True if the next signature of a transaction by the key is a stateful one."""
+        return self.status == SHRINCS_STATE_ENABLED and self.counter < self.capacity
+
+    def next_signature_size(self) -> int:
+        """The size of the next SHRINCS signature of a transaction by the key."""
+        if self.signs_stateful:
+            return shrincs_stateful_signature_size(self.counter)
+        return SHRINCS_STATELESS_SIGNATURE_SIZE
+
+
+def shrincs_stateful_signature_size(counter: int) -> int:
+    """The size of the stateful signature that a SHRINCS key of the device makes when it has made
+    `counter` of them before: 548 bytes for the first one, 16 more for each of the next ones up to
+    789 bytes."""
+    if not 0 <= counter < SHRINCS_SF_CAPACITY:
+        raise ValueError("The key has no leaf for this counter")
+    # The leaves hang from a spine, one at each depth, and two at the last one
+    depth = min(counter + 1, SHRINCS_SF_DEPTH)
+    # the height of the leaf, the randomizer, the index of the leaf, the grinding counter, the 32
+    # chains of the one-time signature, and the authentication path
+    return 1 + 16 + (depth + 7) // 8 + 2 + 32 * 16 + 16 * depth
 OP_1 = 0x51
 OP_2 = 0x52
 OP_NUMEQUAL = 0x9c

@@ -37,6 +37,7 @@ class BitcoinInsType(enum.IntEnum):
     SIGN_PSBT = 0x04
     GET_MASTER_FINGERPRINT = 0x05
     GET_MR_PUBKEY = 0x06  # Pay-to-Merkle-Root prototype
+    MR_SHRINCS_STATE = 0x07  # Pay-to-Merkle-Root prototype
     SIGN_MESSAGE = 0x10
 
 class FrameworkInsType(enum.IntEnum):
@@ -109,6 +110,21 @@ class BitcoinCommandBuilder:
         return self.serialize(
             cla=self.CLA_BITCOIN,
             ins=BitcoinInsType.GET_MR_PUBKEY,
+            cdata=cdata,
+        )
+
+    def mr_shrincs_state(self, bip32_path: str, enable: bool):
+        bip32_path: List[bytes] = bip32_path_from_string(bip32_path)
+
+        cdata: bytes = b"".join([
+            (1 if enable else 0).to_bytes(1, byteorder="big"),
+            len(bip32_path).to_bytes(1, byteorder="big"),
+            *bip32_path
+        ])
+
+        return self.serialize(
+            cla=self.CLA_BITCOIN,
+            ins=BitcoinInsType.MR_SHRINCS_STATE,
             cdata=cdata,
         )
 
