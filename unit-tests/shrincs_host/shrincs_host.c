@@ -7,18 +7,29 @@
 
     shrincs_host keygen <seed> <shape> <depth> [tick|notick]
     shrincs_host sign <seed> <pubkey> <msg> [tick|notick] [<abort_after> <abort_code>]
-    shrincs_host wipecheck <seed> <shape> <depth>
+    shrincs_host signsf <seed> <pubkey> <msg> <tick|notick> <shape> <depth> <state_ctr>
+                        [<abort_after> <abort_code> [seed|pubkey|msg|emit]]
+    shrincs_host sfsize <shape> <depth> <state_ctr>
+    shrincs_host wipecheck <seed> <shape> <depth> [<state_ctr> [<secrets>]]
 
   seed, pubkey and msg are in hex; an empty msg is written "-". With abort_after, the emit
   callback returns abort_code from the call that brings the bytes received to abort_after or
-  more. The results are printed as key=value lines.
+  more (never, if abort_after is negative). The results are printed as key=value lines.
 
-  wipecheck generates the key and signs a message while looking at the stack for copies of the
-  secrets: from inside the tick callback, where the module's copy of sk_seed must be found
-  (which shows that the search works), and after each function has returned, where neither it
-  nor the HMAC key blocks made from sk_prf may be found. A control shows that a secret which a
-  function does leave behind is found. (Not with AddressSanitizer, which forbids reading the
-  stack like this: wipecheck then only prints supported=0.)
+  sign is the stateless signature and signsf the stateful one, which also prints what
+  shrincs_stateful_signature_size gives for the same structure and counter; sfsize prints only
+  that. The last argument of signsf names an argument that the function is given as NULL (the
+  length of the message stays what it is).
+
+  wipecheck generates the key and signs a message, stateless and then stateful (with state_ctr,
+  0 by default), while looking at the stack for copies of the secrets: from inside the tick
+  callback, where the module's copy of sk_seed must be found (which shows that the search
+  works), and after each function has returned, where neither it nor the HMAC key blocks made
+  from sk_prf may be found. After the stateful signature, nor may any of the 16-byte secrets
+  whose hex concatenation is the last argument: the caller gives the secret starts of the
+  chains of the one-time key that signed. A control shows that a secret which a function does
+  leave behind is found. (Not with AddressSanitizer, which forbids reading the stack like this:
+  wipecheck then only prints supported=0.)
 */
 
 #include <stdbool.h>
@@ -193,8 +204,26 @@ static int wipe_emit(void *ctx, const uint8_t *data, size_t len) {
     return 0;
 }
 
+// A 16-byte secret as the module holds it: four big-endian words, in memory order.
+static void as_words(uint8_t *out, const uint8_t *secret) {
+    for (int i = 0; i < 16; i += 4) {
+        const uint8_t *b = secret + i;
+        const uint32_t word =
+            ((uint32_t) b[0] << 24) | ((uint32_t) b[1] << 16) | ((uint32_t) b[2] << 8) | b[3];
+
+        memcpy(out + i, &word, 4);
+    }
+}
+
 // Reads the stack below its own frame, where the functions under test have run and returned.
-__attribute__((noinline)) static int wipecheck(const uint8_t *seed, uint8_t shape, uint8_t depth) {
+// `secrets` are `secret_count` more 16-byte secrets, as words, that the stateful signature
+// must not leave.
+__attribute__((noinline)) static int wipecheck(const uint8_t *seed,
+                                               uint8_t shape,
+                                               uint8_t depth,
+                                               uint64_t state_ctr,
+                                               const uint8_t *secrets,
+                                               size_t secret_count) {
     uint8_t pubkey[SHRINCS_PUBKEY_SIZE];
     static const uint8_t msg[32] = {1, 2, 3};
     int rc, left;
@@ -204,12 +233,8 @@ __attribute__((noinline)) static int wipecheck(const uint8_t *seed, uint8_t shap
         return 0;
     }
 
+    as_words(secret_sk_seed, seed);
     for (int i = 0; i < 16; i++) {
-        uint32_t word;
-        const uint8_t *b = seed + (i & ~3);
-
-        word = ((uint32_t) b[0] << 24) | ((uint32_t) b[1] << 16) | ((uint32_t) b[2] << 8) | b[3];
-        memcpy(secret_sk_seed + (i & ~3), &word, 4);
         secret_hmac_inner[i] = seed[16 + i] ^ 0x36;
         secret_hmac_outer[i] = seed[16 + i] ^ 0x5c;
     }
@@ -237,6 +262,34 @@ __attribute__((noinline)) static int wipecheck(const uint8_t *seed, uint8_t shap
     printf("sign_hmac_key_left_after=%d\n",
            memory_has(wipe_stack_top - WIPE_SCAN_DEPTH, wipe_stack_top, secret_hmac_inner) |
                memory_has(wipe_stack_top - WIPE_SCAN_DEPTH, wipe_stack_top, secret_hmac_outer));
+
+    // The stateless signature left nothing: what is found from here on is the stateful one's.
+    wipe_seen_during = 0;
+    wipe_ticks = 0;
+    rc = shrincs_sign_stateful(seed,
+                               pubkey,
+                               shape,
+                               depth,
+                               state_ctr,
+                               msg,
+                               sizeof(msg),
+                               wipe_emit,
+                               NULL,
+                               wipe_tick,
+                               NULL);
+    left = memory_has(wipe_stack_top - WIPE_SCAN_DEPTH, wipe_stack_top, secret_sk_seed);
+    printf("signsf_rc=%d\n", rc);
+    printf("signsf_sk_seed_seen_during=%d\n", wipe_seen_during);
+    printf("signsf_sk_seed_left_after=%d\n", left);
+    printf("signsf_hmac_key_left_after=%d\n",
+           memory_has(wipe_stack_top - WIPE_SCAN_DEPTH, wipe_stack_top, secret_hmac_inner) |
+               memory_has(wipe_stack_top - WIPE_SCAN_DEPTH, wipe_stack_top, secret_hmac_outer));
+    left = 0;
+    for (size_t i = 0; i < secret_count; i++) {
+        left += memory_has(wipe_stack_top - WIPE_SCAN_DEPTH, wipe_stack_top, secrets + 16 * i);
+    }
+    printf("signsf_chain_secrets=%zu\n", secret_count);
+    printf("signsf_chain_secrets_left_after=%d\n", left);
     return 0;
 }
 
@@ -245,7 +298,10 @@ static int usage(void) {
             "usage: shrincs_host keygen <seed> <shape> <depth> [tick|notick]\n"
             "       shrincs_host sign <seed> <pubkey> <msg> [tick|notick] "
             "[<abort_after> <abort_code>]\n"
-            "       shrincs_host wipecheck <seed> <shape> <depth>\n");
+            "       shrincs_host signsf <seed> <pubkey> <msg> <tick|notick> <shape> <depth> "
+            "<state_ctr> [<abort_after> <abort_code> [seed|pubkey|msg|emit]]\n"
+            "       shrincs_host sfsize <shape> <depth> <state_ctr>\n"
+            "       shrincs_host wipecheck <seed> <shape> <depth> [<state_ctr> [<secrets>]]\n");
     return 2;
 }
 
@@ -262,22 +318,48 @@ int main(int argc, char **argv) {
     if (argc < 5) {
         return usage();
     }
+
+    if (strcmp(argv[1], "sfsize") == 0) {
+        printf("size=%zu\n",
+               shrincs_stateful_signature_size((uint8_t) strtoul(argv[2], NULL, 10),
+                                               (uint8_t) strtoul(argv[3], NULL, 10),
+                                               strtoull(argv[4], NULL, 10)));
+        return 0;
+    }
+
     if (hex_decode(argv[2], seed, sizeof(seed)) != SHRINCS_SEED_SIZE) {
         fprintf(stderr, "bad seed\n");
         return 2;
     }
+    if (strcmp(argv[1], "wipecheck") == 0) {
+        // The secrets to look for are not kept on the stack themselves.
+        static uint8_t secrets[256 * 16];
+        long secrets_len = 0;
+
+        if (argc > 6) {
+            secrets_len = hex_decode(argv[6], secrets, sizeof(secrets));
+            if (secrets_len < 0 || secrets_len % 16 != 0) {
+                fprintf(stderr, "bad secrets\n");
+                return 2;
+            }
+            for (long i = 0; i < secrets_len; i += 16) {
+                as_words(secrets + i, secrets + i);
+            }
+        }
+        return wipecheck(seed,
+                         (uint8_t) strtoul(argv[3], NULL, 10),
+                         (uint8_t) strtoul(argv[4], NULL, 10),
+                         argc > 5 ? strtoull(argv[5], NULL, 10) : 0,
+                         secrets,
+                         (size_t) secrets_len / 16);
+    }
+
     if (argc > 5) {
         if (strcmp(argv[5], "notick") == 0) {
             use_tick = false;
         } else if (strcmp(argv[5], "tick") != 0) {
             return usage();
         }
-    }
-
-    if (strcmp(argv[1], "wipecheck") == 0) {
-        return wipecheck(seed,
-                         (uint8_t) strtoul(argv[3], NULL, 10),
-                         (uint8_t) strtoul(argv[4], NULL, 10));
     }
 
     if (strcmp(argv[1], "keygen") == 0) {
@@ -323,6 +405,49 @@ int main(int argc, char **argv) {
         seconds = now_seconds() - start;
         printf("rc=%d\n", rc);
         print_hex("sig", sink.buf, sink.len);
+        printf("emit_bytes=%zu\n", sink.len);
+        printf("emit_calls=%zu\n", sink.calls);
+        printf("emit_max_chunk=%zu\n", sink.max_chunk);
+        printf("emit_calls_after_abort=%zu\n", sink.calls_after_abort);
+        printf("emit_overflow=%d\n", sink.overflow ? 1 : 0);
+    } else if (strcmp(argv[1], "signsf") == 0 && argc >= 9) {
+        const uint8_t shape = (uint8_t) strtoul(argv[6], NULL, 10);
+        const uint8_t depth = (uint8_t) strtoul(argv[7], NULL, 10);
+        const uint64_t state_ctr = strtoull(argv[8], NULL, 10);
+        const char *null_arg = argc > 11 ? argv[11] : "";
+        long msg_len;
+
+        if (hex_decode(argv[3], pubkey, sizeof(pubkey)) != SHRINCS_PUBKEY_SIZE) {
+            fprintf(stderr, "bad pubkey\n");
+            return 2;
+        }
+        msg_len = hex_decode(argv[4], msg, sizeof(msg));
+        if (msg_len < 0) {
+            fprintf(stderr, "bad msg\n");
+            return 2;
+        }
+        sink.abort_after = -1;
+        if (argc > 10) {
+            sink.abort_after = strtol(argv[9], NULL, 10);
+            sink.abort_code = (int) strtol(argv[10], NULL, 10);
+        }
+        start = now_seconds();
+        // A NULL message pointer must be accepted for an empty message.
+        rc = shrincs_sign_stateful(strcmp(null_arg, "seed") == 0 ? NULL : seed,
+                                   strcmp(null_arg, "pubkey") == 0 ? NULL : pubkey,
+                                   shape,
+                                   depth,
+                                   state_ctr,
+                                   msg_len == 0 || strcmp(null_arg, "msg") == 0 ? NULL : msg,
+                                   (size_t) msg_len,
+                                   strcmp(null_arg, "emit") == 0 ? NULL : sink_emit,
+                                   &sink,
+                                   use_tick ? ticker_tick : NULL,
+                                   &ticker);
+        seconds = now_seconds() - start;
+        printf("rc=%d\n", rc);
+        print_hex("sig", sink.buf, sink.len);
+        printf("size=%zu\n", shrincs_stateful_signature_size(shape, depth, state_ctr));
         printf("emit_bytes=%zu\n", sink.len);
         printf("emit_calls=%zu\n", sink.calls);
         printf("emit_max_chunk=%zu\n", sink.max_chunk);

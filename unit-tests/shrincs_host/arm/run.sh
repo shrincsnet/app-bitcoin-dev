@@ -3,8 +3,9 @@
 # Builds arm_test.c with src/shrincs for the device's CPU (ARM Cortex-M35P) in several
 # configurations, and runs each on QEMU's Cortex-M33 (same instruction set, ARMv8-M Mainline):
 #
-#   - the code the device will run gives the reference's public keys and signatures;
-#   - how much stack the two public functions really use there.
+#   - the code the device will run gives the reference's public keys and signatures, stateless
+#     and stateful;
+#   - how much stack the three public functions that compute really use there.
 #
 # Needs arm-none-eabi-gcc (with newlib) and qemu-system-arm; clang is used too if it can
 # target ARM. Prints the per-function frame sizes the compiler reports (-fstack-usage) as well.

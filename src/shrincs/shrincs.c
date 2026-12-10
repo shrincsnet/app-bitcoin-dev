@@ -1,5 +1,5 @@
 /*
-  SHRINCS public key generation and stateless signing. See shrincs.h.
+  SHRINCS public key generation, stateless signing and stateful signing. See shrincs.h.
 
   The names and the structure follow the reference implementation (shrincs.py of the SHRINCS
   BIP), which is the specification of every byte that is hashed here.
@@ -8,7 +8,8 @@
   bytes. Its first block is constant for a key, so the SHA-256 state after that block (the
   "midstate") is computed once per call and every tweaked hash resumes from a copy of it. F,
   H and PRF then cost a single compression each, and they are nearly all the work: about
-  300,000 of them for a public key and 1,700,000 for a signature.
+  300,000 of them for a public key, 1,700,000 for a stateless signature, and 9,200 for a
+  stateful signature of an unbalanced tree of depth 16.
 
   For that reason the 16-byte values of the scheme (tree nodes, WOTS chain values, secrets)
   are kept as four big-endian 32-bit words, which is what SHA-256 computes on, and the second
@@ -45,6 +46,7 @@
 #define SHR_WOTS_TW_CHAINS   35   // WOTS_TW_CHAIN_COUNT: message and checksum chains
 #define SHR_WOTS_TW_CSUM_MAX 480  // WOTS_TW_CHECKSUM_MAX
 #define SHR_WOTS_C_CHAINS    32   // WOTS_C_CHAIN_COUNT
+#define SHR_WOTS_C_SUM       240  // WOTS_C_CONSTANT_SUM
 #define SHR_LAYERS           5    // SPHX_LAYER_COUNT
 #define SHR_XMSS_HEIGHT      9    // SPHX_XMSS_HEIGHT
 #define SHR_FORS_HEIGHT      13   // SPHX_FORS_HEIGHT
@@ -53,6 +55,19 @@
 #define SHR_TREE_INDEX_SIZE  5    // SPHX_DIGEST_TREE_INDEX_SIZE
 #define SHR_FXMSS_HEIGHT     255  // FXMSS_HEIGHT, also the indicator byte of a stateless signature
 #define SHR_BXMSS_MAX_DEPTH  64   // BXMSS_MAX_DEPTH
+#define SHR_FXMSS_INDEX_BITS 64   // FXMSS_INDEX_BITS
+
+// The grinding counters that wots_c_grind_to_constant_sum tries: every 16-bit one.
+#define SHR_WOTS_C_COUNTERS 65536
+
+// The position of a leaf of the stateful tree as the message hashes of a stateful signature
+// take it: height(1) || index(8).
+#define SHR_LEAF_SIZE 9
+
+// A stateful signature up to its WOTS+C chain values is the indicator byte and R, then the
+// index of the leaf (1 to 8 bytes) and the grinding counter.
+#define SHR_SF_HEAD_SIZE     (1 + SHR_N)
+#define SHR_SF_HEAD_SIZE_MAX (SHR_SF_HEAD_SIZE + SHR_FXMSS_INDEX_BITS / 8 + 2)
 
 // ADRS types. The types of the stateful component (WOTS+C) are those of the stateless one
 // (WOTS-TW) plus 16.
@@ -64,6 +79,7 @@
 #define SHR_WOTS_PRF      5  // SL_WOTS_TW_PRF;  SF_WOTS_C_PRF is 21
 #define SHR_SL_FORS_PRF   6
 #define SHR_SF_FXMSS_TREE 18
+#define SHR_SF_GRIND      22  // SF_WOTS_C_GRIND
 #define SHR_SF_TYPE_BASE  16
 
 // An ADRS is height(1) || index(8) || type(1) || word1(4) || word2(4) || word3(4).
@@ -84,6 +100,26 @@
 #define SHR_BXMSS_ROOT_STACK_NODES SHRINCS_BALANCED_DEPTH_SUPPORTED
 #else
 #define SHR_BXMSS_ROOT_STACK_NODES 1
+#endif
+
+// Nodes of an authentication path that stateful signing keeps while it checks the root they
+// lead to, so that it emits them afterwards without computing them a second time. The path of
+// a balanced tree must fit entirely (it has `depth` nodes, and the buffer is the treehash
+// stack too: see fxmss_sign). The path of an unbalanced tree can have up to 255 nodes: those
+// beyond the buffer are computed twice.
+#if SHRINCS_BALANCED_DEPTH_SUPPORTED > 16
+#define SHR_FXMSS_PATH_NODES SHRINCS_BALANCED_DEPTH_SUPPORTED
+#else
+#define SHR_FXMSS_PATH_NODES 16
+#endif
+
+// The sizes that shrincs.h promises are those of the shortest and of the longest path.
+#if SHRINCS_SF_SIGNATURE_SIZE_MIN != SHR_SF_HEAD_SIZE + 1 + 2 + (SHR_WOTS_C_CHAINS + 1) * SHR_N
+#error "SHRINCS_SF_SIGNATURE_SIZE_MIN is wrong"
+#endif
+#if SHRINCS_SF_SIGNATURE_SIZE_MAX != \
+    SHR_SF_HEAD_SIZE_MAX + (SHR_WOTS_C_CHAINS + SHR_FXMSS_HEIGHT) * SHR_N
+#error "SHRINCS_SF_SIGNATURE_SIZE_MAX is wrong"
 #endif
 
 // The functions that own a large buffer are kept out of line, so that the buffer is on the
@@ -520,6 +556,22 @@ static void wots_chain(shr_ctx_t *c,
 }
 
 /**
+ * The first payload word of the PRF address of a WOTS+C chain (WotsCPrf of the reference): the
+ * structure of the stateful tree.
+ */
+static uint32_t wots_c_prf_word1(const shr_ctx_t *c) {
+    return ((uint32_t) c->fx_balanced << 24) | ((uint32_t) c->fx_depth << 16);
+}
+
+/**
+ * The length of chain i among those that a 16-byte value stands for: its bits, four at a time,
+ * most significant first (base_2b of the reference).
+ */
+static uint32_t chain_length(const uint32_t *value, uint32_t i) {
+    return (value[i >> 3] >> (28 - 4 * (i & 7))) & 15;
+}
+
+/**
  * wots_tw_pubkey_gen (stateful false) and wots_c_pubkey_gen (stateful true) of the reference.
  *
  * The key is that of the leaf `keypair` of the XMSS tree at the context's ADRS height and
@@ -532,8 +584,7 @@ static void wots_pubkey_gen(shr_ctx_t *c, bool stateful, uint32_t keypair, uint3
     const uint32_t type_base = stateful ? SHR_SF_TYPE_BASE : 0;
     const uint32_t chains = stateful ? SHR_WOTS_C_CHAINS : SHR_WOTS_TW_CHAINS;
     const uint32_t word1 = stateful ? 0 : keypair;
-    const uint32_t prf_word1 =
-        stateful ? ((uint32_t) c->fx_balanced << 24) | ((uint32_t) c->fx_depth << 16) : keypair;
+    const uint32_t prf_word1 = stateful ? wots_c_prf_word1(c) : keypair;
 
     // T_sl / T_sf: the hash of all the chain tips, absorbed as they are computed.
     stream_init_midstate(&tips, c->mid);
@@ -582,12 +633,77 @@ static void wots_tw_sign(shr_ctx_t *c, uint32_t keypair, const uint32_t *message
 
         if (i < SHR_WOTS_TW_CHAINS1) {
             // The message, four bits at a time, most significant first.
-            stop = (message[i >> 3] >> (28 - 4 * (i & 7))) & 15;
+            stop = chain_length(message, i);
         } else {
             // Then the checksum, likewise.
             stop = (checksum >> (4 * (SHR_WOTS_TW_CHAINS - 1 - i))) & 15;
         }
         wots_chain(c, 0, keypair, keypair, i, stop, value);
+        emit_node(c, value);
+    }
+}
+
+/**
+ * wots_c_grind_to_constant_sum of the reference, for the FXMSS leaf at the context's ADRS
+ * height and index: looks for the lowest counter whose hash with the digest (H_grind) stands
+ * for chain lengths that add up to WOTS_C_CONSTANT_SUM. About one counter in 65 does.
+ *
+ * @param[out] lengths
+ *   Receives that hash.
+ *
+ * @return the counter, or a negative number if there is none (practically impossible).
+ */
+static int32_t wots_c_grind(shr_ctx_t *c, const uint8_t digest[32], uint32_t *lengths) {
+    uint32_t *w = c->w;
+
+    set_adrs(c, SHR_SF_GRIND, 0, 0, 0);
+    for (uint32_t counter = 0; counter < SHR_WOTS_C_COUNTERS; counter++) {
+        uint32_t sum = 0;
+
+        // The block that follows the midstate is the first 10 bytes of the ADRS (all but its
+        // payload words), the digest, eight zero bytes, the counter, and the padding. The
+        // digest starts in the middle of a word.
+        w[0] = c->adrs[0];
+        w[1] = c->adrs[1];
+        w[2] = c->adrs[2] | ((uint32_t) digest[0] << 8) | digest[1];
+        load_be_words(w + 3, digest + 2, 7);
+        w[10] = ((uint32_t) digest[30] << 24) | ((uint32_t) digest[31] << 16);
+        w[11] = 0;
+        w[12] = counter;
+        w[13] = 0x80000000;
+        w[14] = 0;
+        w[15] = (64 + 10 + 32 + 8 + 2) * 8;
+
+        sha256_compress(c->mid, c->st, w);
+        c->work++;
+        tick(c);
+
+        for (uint32_t i = 0; i < SHR_WOTS_C_CHAINS; i++) {
+            sum += chain_length(c->st, i);
+        }
+        if (sum == SHR_WOTS_C_SUM) {
+            copy_words(lengths, c->st, SHR_NW);
+            return (int32_t) counter;
+        }
+    }
+    return -1;
+}
+
+/**
+ * wots_c_sign of the reference, after the grinding: emits the chain values of the WOTS+C
+ * signature under the FXMSS leaf at the context's ADRS height and index.
+ *
+ * (Out of line, small as its buffer is: it would otherwise be in the frame of fxmss_sign,
+ * which is on the stack while the tree is computed.)
+ *
+ * @param[in] lengths
+ *   The hash that wots_c_grind found: the lengths of the chains.
+ */
+SHR_NOINLINE static void wots_c_sign(shr_ctx_t *c, const uint32_t *lengths) {
+    uint32_t value[SHR_NW];
+
+    for (uint32_t i = 0; i < SHR_WOTS_C_CHAINS && c->err == 0; i++) {
+        wots_chain(c, SHR_SF_TYPE_BASE, wots_c_prf_word1(c), 0, i, chain_length(lengths, i), value);
         emit_node(c, value);
     }
 }
@@ -639,7 +755,7 @@ static void treehash(shr_ctx_t *c,
                      unsigned kind,
                      uint32_t leaf_height,
                      uint32_t height,
-                     uint32_t first_leaf,
+                     uint64_t first_leaf,
                      uint32_t *stack,
                      uint32_t *out) {
     for (uint64_t leaf = first_leaf;; leaf++) {
@@ -722,21 +838,71 @@ SHR_NOINLINE static void bxmss_root(shr_ctx_t *c, uint32_t *out) {
 }
 
 /**
- * fxmss_node of the reference for the root of an unbalanced stateful tree, of depth
- * c->fx_depth.
+ * fxmss_node of the reference for the node of index 0 at depth `node_depth` of an unbalanced
+ * stateful tree, of depth c->fx_depth >= node_depth. At depth 0 it is the root.
  *
  * The tree is a spine of nodes of index 0, each with a leaf of index 1 as its right child,
  * that ends with a leaf at the depth of the tree: start from that last leaf and go up.
  */
-static void uxmss_root(shr_ctx_t *c, uint32_t *out) {
+static void uxmss_node(shr_ctx_t *c, uint32_t node_depth, uint32_t *out) {
     uint32_t right[SHR_NW];
     uint32_t depth = c->fx_depth;
 
     tree_leaf(c, SHR_TREE_FXMSS, SHR_FXMSS_HEIGHT - depth, 0, out);
-    while (depth > 0) {
+    while (depth > node_depth) {
         tree_leaf(c, SHR_TREE_FXMSS, SHR_FXMSS_HEIGHT - depth, 1, right);
         depth--;
         tree_parent(c, SHR_TREE_FXMSS, SHR_FXMSS_HEIGHT - depth, 0, out, right, out);
+    }
+}
+
+/**
+ * The index of the ancestor of a leaf that is `level` levels above it. Beyond the width of an
+ * index there is only node 0.
+ */
+static uint64_t ancestor_index(uint64_t leaf_index, uint32_t level) {
+    return level < SHR_FXMSS_INDEX_BITS ? leaf_index >> level : 0;
+}
+
+/**
+ * fxmss_node of the reference for a node of the authentication path of a leaf of the stateful
+ * tree: the sibling of the ancestor of the leaf that is `level` levels above it.
+ *
+ * @param[in]  leaf_depth
+ *   Depth of the leaf, at least 1.
+ * @param[in]  leaf_index
+ *   Index of the leaf.
+ * @param[in]  level
+ *   Less than leaf_depth.
+ * @param[out] stack
+ *   Scratch memory of level * SHR_NW words for treehash. Only a balanced tree uses it.
+ * @param[out] out
+ *   The node.
+ */
+static void fxmss_sibling(shr_ctx_t *c,
+                          uint32_t leaf_depth,
+                          uint64_t leaf_index,
+                          uint32_t level,
+                          uint32_t *stack,
+                          uint32_t *out) {
+    const uint64_t index = ancestor_index(leaf_index, level) ^ 1;
+    const uint32_t depth = leaf_depth - level;
+
+    if (c->fx_balanced != 0) {
+        // The root of a subtree of 2^level leaves.
+        treehash(c,
+                 SHR_TREE_FXMSS,
+                 SHR_FXMSS_HEIGHT - leaf_depth,
+                 level,
+                 index << level,
+                 stack,
+                 out);
+    } else if (index != 0) {
+        // The leaf that hangs from the spine at that depth.
+        tree_leaf(c, SHR_TREE_FXMSS, SHR_FXMSS_HEIGHT - depth, 1, out);
+    } else {
+        // The spine below a leaf of index 1: everything deeper than that leaf.
+        uxmss_node(c, depth, out);
     }
 }
 
@@ -810,13 +976,24 @@ static void stream_update_message(shr_ctx_t *c,
 }
 
 /**
- * Computes the randomizer R (PRF_msg_sl of the reference, with opt_rand = pk_seed) and the
- * digest (H_msg_sl) of the message 0x00 || 0x00 || sf_root || msg, which is what
- * slh_dsa_sign hashes for an empty context once shrincs_sign has prepended sf_root.
+ * Computes the randomizer R and the digest of the message, for either component.
+ *
+ * Stateless (leaf is NULL): PRF_msg_sl of the reference, with opt_rand = pk_seed, and
+ * H_msg_sl, of the message 0x00 || 0x00 || sf_root || msg, which is what slh_dsa_sign hashes
+ * for an empty context once shrincs_sign has prepended sf_root.
+ *
+ * Stateful (leaf is the SHR_LEAF_SIZE bytes of the position of the signing leaf): PRF_msg_sf
+ * and H_msg_sf, of the message 0x00 || 0x00 || sl_root || msg that shrincs_sign binds to the
+ * stateless component in the same manner.
+ *
+ * The two are the same computation, in which the root of the component that signs and the
+ * root of the other one trade places. The stateful one also hashes the leaf, and pads the
+ * HMAC key with 0xFF instead of zeros.
  */
 SHR_NOINLINE static void message_digest(shr_ctx_t *c,
                                         const uint8_t *sk_prf,
                                         const uint8_t *pubkey,
+                                        const uint8_t *leaf,
                                         const uint8_t *msg,
                                         size_t msg_len,
                                         uint8_t randomizer[SHR_N],
@@ -824,22 +1001,25 @@ SHR_NOINLINE static void message_digest(shr_ctx_t *c,
     sha256_stream_t s;
     uint8_t key[64];
     uint8_t inner[32];
+    const bool stateful = leaf != NULL;
+    const size_t leaf_len = stateful ? SHR_LEAF_SIZE : 0;
     const uint8_t *pk_seed = pubkey;
-    const uint8_t *sl_root = pubkey + SHR_N;
-    const uint8_t *sf_root = pubkey + 2 * SHR_N;
+    const uint8_t *own_root = pubkey + (stateful ? 2 : 1) * SHR_N;    // of what signs
+    const uint8_t *other_root = pubkey + (stateful ? 1 : 2) * SHR_N;  // bound into the message
     const uint8_t zeros[4] = {0, 0, 0, 0};
 
-    // R = HMAC-SHA-256(sk_prf, pk_seed || 0x00 || 0x00 || sf_root || msg)[0:16].
-    // The key is padded with zeros to a block; 0x36 and 0x5c are HMAC's ipad and opad.
-    memset(key, 0x36, sizeof(key));
+    // R = HMAC-SHA-256(key, pk_seed || leaf || 0x00 || 0x00 || other_root || msg)[0:16].
+    // The key is sk_prf, padded to a block; 0x36 and 0x5c are HMAC's ipad and opad.
+    memset(key, stateful ? 0xFF ^ 0x36 : 0x36, sizeof(key));
     for (unsigned i = 0; i < SHR_N; i++) {
-        key[i] ^= sk_prf[i];
+        key[i] = sk_prf[i] ^ 0x36;
     }
     stream_init(&s);
     stream_update(&s, c->w, key, sizeof(key));
     stream_update(&s, c->w, pk_seed, SHR_N);
+    stream_update(&s, c->w, leaf, leaf_len);
     stream_update(&s, c->w, zeros, 2);  // domain separator 0, and the length of the context
-    stream_update(&s, c->w, sf_root, SHR_N);
+    stream_update(&s, c->w, other_root, SHR_N);
     stream_update_message(c, &s, msg, msg_len);
     stream_final(&s, c->w);
     store_be_words(inner, s.h, 8);
@@ -853,14 +1033,16 @@ SHR_NOINLINE static void message_digest(shr_ctx_t *c,
     stream_final(&s, c->w);
     store_be_words(randomizer, s.h, SHR_NW);
 
-    // digest = SHA-256(R || pk_seed || SHA-256(R || pk_seed || sl_root || M) || 0^4), where
-    // M = 0x00 || 0x00 || sf_root || msg. pk_seed is not padded to a block here.
+    // digest = SHA-256(R || pk_seed || SHA-256(R || pk_seed || own_root || leaf || M) || tail),
+    // where M = 0x00 || 0x00 || other_root || msg, and tail is the leaf again if stateful and
+    // 0^4 if stateless. pk_seed is not padded to a block here.
     stream_init(&s);
     stream_update(&s, c->w, randomizer, SHR_N);
     stream_update(&s, c->w, pk_seed, SHR_N);
-    stream_update(&s, c->w, sl_root, SHR_N);
+    stream_update(&s, c->w, own_root, SHR_N);
+    stream_update(&s, c->w, leaf, leaf_len);
     stream_update(&s, c->w, zeros, 2);
-    stream_update(&s, c->w, sf_root, SHR_N);
+    stream_update(&s, c->w, other_root, SHR_N);
     stream_update_message(c, &s, msg, msg_len);
     stream_final(&s, c->w);
     store_be_words(inner, s.h, 8);
@@ -869,7 +1051,11 @@ SHR_NOINLINE static void message_digest(shr_ctx_t *c,
     stream_update(&s, c->w, randomizer, SHR_N);
     stream_update(&s, c->w, pk_seed, SHR_N);
     stream_update(&s, c->w, inner, sizeof(inner));
-    stream_update(&s, c->w, zeros, 4);
+    if (stateful) {
+        stream_update(&s, c->w, leaf, leaf_len);
+    } else {
+        stream_update(&s, c->w, zeros, 4);
+    }
     stream_final(&s, c->w);
     store_be_words(digest, s.h, 8);
 
@@ -900,6 +1086,223 @@ SHR_NOINLINE static void xmss_sign(shr_ctx_t *c, uint32_t leaf_index, uint32_t *
 }
 
 /* ---------------------------------------------------------------------------------------- */
+/* Stateful signing                                                                         */
+/* ---------------------------------------------------------------------------------------- */
+
+/**
+ * The structures that shrincs_keygen of the reference accepts, less the balanced trees that
+ * are too deep for this build.
+ *
+ * @return SHRINCS_OK, SHRINCS_ERR_INVALID_STRUCTURE or SHRINCS_ERR_UNSUPPORTED_DEPTH.
+ */
+static int fxmss_check_structure(uint8_t sf_shape, uint8_t sf_depth) {
+    if (sf_shape != SHRINCS_SHAPE_UNBALANCED && sf_shape != SHRINCS_SHAPE_BALANCED) {
+        return SHRINCS_ERR_INVALID_STRUCTURE;
+    }
+    if (sf_shape == SHRINCS_SHAPE_BALANCED) {
+        if (sf_depth > SHR_BXMSS_MAX_DEPTH) {
+            return SHRINCS_ERR_INVALID_STRUCTURE;
+        }
+        if (sf_depth > SHRINCS_BALANCED_DEPTH_SUPPORTED) {
+            return SHRINCS_ERR_UNSUPPORTED_DEPTH;
+        }
+    }
+    return SHRINCS_OK;
+}
+
+/**
+ * shrincs_sf_leaf_select of the reference: the leaf that signs when the key has issued
+ * `state_ctr` stateful signatures before. The structure must be valid.
+ *
+ * An unbalanced tree is used from the top: counter 0 selects the leaf of depth 1, whose
+ * signature is the shortest, and the last two counters the two leaves at the depth of the
+ * tree. A balanced tree is used from left to right.
+ *
+ * @param[out] leaf_depth
+ *   Depth of the leaf (FXMSS_HEIGHT minus its height), at least 1.
+ * @param[out] leaf_index
+ *   Index of the leaf at that depth.
+ *
+ * @return false if the counter selects no leaf: it is beyond the last one, or the depth of the
+ * tree is 0, which leaves it without a leaf that may sign.
+ */
+static bool fxmss_leaf_select(uint8_t sf_shape,
+                              uint8_t sf_depth,
+                              uint64_t state_ctr,
+                              uint32_t *leaf_depth,
+                              uint64_t *leaf_index) {
+    if (sf_depth == 0) {
+        return false;
+    }
+    if (sf_shape == SHRINCS_SHAPE_BALANCED) {
+        // (At the width of an index every counter selects a leaf, and the shift would overflow.)
+        if (sf_depth < SHR_FXMSS_INDEX_BITS && state_ctr >= (uint64_t) 1 << sf_depth) {
+            return false;
+        }
+        *leaf_depth = sf_depth;
+        *leaf_index = state_ctr;
+        return true;
+    }
+    if (state_ctr > sf_depth) {
+        return false;
+    }
+    if (state_ctr == sf_depth) {
+        *leaf_depth = sf_depth;
+        *leaf_index = 0;
+    } else {
+        *leaf_depth = (uint32_t) state_ctr + 1;
+        *leaf_index = 1;
+    }
+    return true;
+}
+
+/**
+ * Bytes that the index of a leaf of that depth takes in a signature: as many as the largest
+ * index at that depth does.
+ */
+static uint32_t leaf_index_size(uint32_t leaf_depth) {
+    return ((leaf_depth < SHR_FXMSS_INDEX_BITS ? leaf_depth : SHR_FXMSS_INDEX_BITS) + 7) / 8;
+}
+
+/**
+ * The part of the stateful path of shrincs_sign of the reference that depends on the message,
+ * for the leaf at the context's ADRS height and index: the randomizer R (PRF_msg_sf), the
+ * digest (H_msg_sf) and the grinding (wots_c_grind_to_constant_sum).
+ *
+ * It comes first, and in a function of its own, so that the buffers of the message hashes are
+ * no longer on the stack when the tree is computed, which is what needs the most stack.
+ *
+ * @param[in]  leaf_depth
+ *   Depth of the signing leaf.
+ * @param[out] head
+ *   Receives the signature up to the WOTS+C chain values: the indicator byte (the height of
+ *   the leaf), R, the index of the leaf and the grinding counter.
+ * @param[out] lengths
+ *   Receives the hash that stands for the lengths of the chains of the signature.
+ *
+ * @return SHRINCS_OK or SHRINCS_ERR_GRIND_EXHAUSTED.
+ */
+SHR_NOINLINE static int sf_sign_message(shr_ctx_t *c,
+                                        const uint8_t *sk_prf,
+                                        const uint8_t *pubkey,
+                                        const uint8_t *msg,
+                                        size_t msg_len,
+                                        uint32_t leaf_depth,
+                                        uint8_t head[SHR_SF_HEAD_SIZE_MAX],
+                                        uint32_t *lengths) {
+    uint8_t digest[32];
+    uint8_t leaf[SHR_LEAF_SIZE];
+    const uint32_t index_size = leaf_index_size(leaf_depth);
+    int32_t counter;
+
+    leaf[0] = c->adrs_height;
+    put_be32(leaf + 1, (uint32_t) (c->adrs_index >> 32));
+    put_be32(leaf + 5, (uint32_t) c->adrs_index);
+
+    head[0] = leaf[0];
+    message_digest(c, sk_prf, pubkey, leaf, msg, msg_len, head + 1, digest);
+    // The signature has the low bytes of the index: the others are zero for every leaf of
+    // that depth.
+    memcpy(head + SHR_SF_HEAD_SIZE, leaf + SHR_LEAF_SIZE - index_size, index_size);
+
+    counter = wots_c_grind(c, digest, lengths);
+    if (counter < 0) {
+        return SHRINCS_ERR_GRIND_EXHAUSTED;
+    }
+    head[SHR_SF_HEAD_SIZE + index_size] = (uint8_t) (counter >> 8);
+    head[SHR_SF_HEAD_SIZE + index_size + 1] = (uint8_t) counter;
+    return SHRINCS_OK;
+}
+
+/**
+ * The rest of the stateful path of shrincs_sign: checks that the leaf and its authentication
+ * path lead to sf_root (fxmss_pubkey_from_sig of the reference, with the public key of the
+ * leaf in place of the one a verifier recovers from the signature), then emits the signature:
+ * its head, the WOTS+C chain values (wots_c_sign of the reference) and the path (the rest of
+ * its fxmss_sign).
+ *
+ * Nothing is emitted before the root is known to be right: a signature made for a wrong
+ * sf_root would not verify, and would have used the one-time key all the same. The nodes of
+ * the path are nearly all the work, so those that fit are kept in a buffer between the check
+ * and their emission. For a balanced tree that is all of them, and they are computed from the
+ * top of the path down, so that the entries of the buffer below a node, which are not written
+ * yet, are the stack that treehash needs to compute it. Those that do not fit (an unbalanced
+ * tree, from SHR_FXMSS_PATH_NODES levels above the leaf) are single leaves, computed once for
+ * the check and once more to emit them.
+ *
+ * @param[in] sf_root
+ *   The sf_root of the public key.
+ * @param[in] head
+ *   What sf_sign_message made.
+ * @param[in] lengths
+ *   Likewise.
+ *
+ * @return SHRINCS_OK, SHRINCS_ERR_KEY_MISMATCH (nothing was emitted), or the non-zero value
+ * that the emit callback returned.
+ */
+SHR_NOINLINE static int fxmss_sign(shr_ctx_t *c,
+                                   const uint8_t *sf_root,
+                                   uint32_t leaf_depth,
+                                   uint64_t leaf_index,
+                                   const uint8_t *head,
+                                   const uint32_t *lengths) {
+    uint32_t path[SHR_FXMSS_PATH_NODES * SHR_NW];
+    uint32_t node[SHR_NW];
+    uint32_t sibling[SHR_NW];
+    const uint32_t leaf_height = SHR_FXMSS_HEIGHT - leaf_depth;
+    const uint32_t kept = leaf_depth < SHR_FXMSS_PATH_NODES ? leaf_depth : SHR_FXMSS_PATH_NODES;
+    uint32_t wrong = 0;
+
+    for (uint32_t level = kept; level-- > 0;) {
+        fxmss_sibling(c, leaf_depth, leaf_index, level, path, path + level * SHR_NW);
+    }
+
+    tree_leaf(c, SHR_TREE_FXMSS, leaf_height, leaf_index, node);
+    for (uint32_t level = 0; level < leaf_depth; level++) {
+        const uint64_t index = ancestor_index(leaf_index, level);
+        const uint32_t *other = sibling;
+
+        if (level < kept) {
+            other = path + level * SHR_NW;
+        } else {
+            // (Only an unbalanced tree has a path that long, and its nodes need no stack.)
+            fxmss_sibling(c, leaf_depth, leaf_index, level, NULL, sibling);
+        }
+        if ((index & 1) != 0) {
+            tree_parent(c, SHR_TREE_FXMSS, leaf_height + level + 1, index >> 1, other, node, node);
+        } else {
+            tree_parent(c, SHR_TREE_FXMSS, leaf_height + level + 1, index >> 1, node, other, node);
+        }
+    }
+
+    // Both roots are public.
+    load_be_words(sibling, sf_root, SHR_NW);
+    for (unsigned i = 0; i < SHR_NW; i++) {
+        wrong |= node[i] ^ sibling[i];
+    }
+    if (wrong != 0) {
+        return SHRINCS_ERR_KEY_MISMATCH;
+    }
+
+    emit(c, head, SHR_SF_HEAD_SIZE);
+    emit(c, head + SHR_SF_HEAD_SIZE, leaf_index_size(leaf_depth) + 2);
+
+    c->adrs_height = (uint8_t) leaf_height;
+    c->adrs_index = leaf_index;
+    wots_c_sign(c, lengths);
+
+    for (uint32_t level = 0; level < leaf_depth && c->err == 0; level++) {
+        if (level < kept) {
+            emit_node(c, path + level * SHR_NW);
+        } else {
+            fxmss_sibling(c, leaf_depth, leaf_index, level, NULL, node);
+            emit_node(c, node);
+        }
+    }
+    return c->err;
+}
+
+/* ---------------------------------------------------------------------------------------- */
 /* SHRINCS                                                                                  */
 /* ---------------------------------------------------------------------------------------- */
 
@@ -911,20 +1314,14 @@ int shrincs_keygen_pubkey(const uint8_t seed[SHRINCS_SEED_SIZE],
                           void *tick_ctx) {
     shr_ctx_t c;
     uint32_t roots[2 * SHR_NW];
+    int ret;
 
     if (seed == NULL || pubkey == NULL) {
         return SHRINCS_ERR_INVALID_ARGUMENT;
     }
-    if (sf_shape != SHRINCS_SHAPE_UNBALANCED && sf_shape != SHRINCS_SHAPE_BALANCED) {
-        return SHRINCS_ERR_INVALID_STRUCTURE;
-    }
-    if (sf_shape == SHRINCS_SHAPE_BALANCED) {
-        if (sf_depth > SHR_BXMSS_MAX_DEPTH) {
-            return SHRINCS_ERR_INVALID_STRUCTURE;
-        }
-        if (sf_depth > SHRINCS_BALANCED_DEPTH_SUPPORTED) {
-            return SHRINCS_ERR_UNSUPPORTED_DEPTH;
-        }
+    ret = fxmss_check_structure(sf_shape, sf_depth);
+    if (ret != SHRINCS_OK) {
+        return ret;
     }
 
     ctx_init(&c, seed, tick_cb, tick_ctx);
@@ -940,7 +1337,7 @@ int shrincs_keygen_pubkey(const uint8_t seed[SHRINCS_SEED_SIZE],
     if (c.fx_balanced != 0) {
         bxmss_root(&c, roots + SHR_NW);
     } else {
-        uxmss_root(&c, roots + SHR_NW);
+        uxmss_node(&c, 0, roots + SHR_NW);
     }
 
     // pk_seed || sl_root || sf_root. The seed is not read after this, so pubkey may be seed.
@@ -982,7 +1379,7 @@ int shrincs_sign_stateless(const uint8_t seed[SHRINCS_SEED_SIZE],
 
     // The indicator byte of a stateless signature, then the randomizer.
     head[0] = SHR_FXMSS_HEIGHT;
-    message_digest(&c, seed + SHR_N, pubkey, msg, msg_len, head + 1, digest);
+    message_digest(&c, seed + SHR_N, pubkey, NULL, msg, msg_len, head + 1, digest);
     emit(&c, head, sizeof(head));
 
     // slh_dsa_digest_message: the digest gives the FORS message, then the index of the XMSS
@@ -1023,6 +1420,71 @@ int shrincs_sign_stateless(const uint8_t seed[SHRINCS_SEED_SIZE],
         }
     }
 
+    wipe(&c, sizeof(c));
+    return ret;
+}
+
+size_t shrincs_stateful_signature_size(uint8_t sf_shape, uint8_t sf_depth, uint64_t state_ctr) {
+    uint64_t leaf_index;
+    uint32_t leaf_depth;
+
+    if (fxmss_check_structure(sf_shape, sf_depth) != SHRINCS_OK ||
+        !fxmss_leaf_select(sf_shape, sf_depth, state_ctr, &leaf_depth, &leaf_index)) {
+        return 0;
+    }
+    // The head, the WOTS+C chain values, and the path: a node for each level above the leaf.
+    return SHR_SF_HEAD_SIZE + leaf_index_size(leaf_depth) + 2 +
+           (SHR_WOTS_C_CHAINS + (size_t) leaf_depth) * SHR_N;
+}
+
+int shrincs_sign_stateful(const uint8_t seed[SHRINCS_SEED_SIZE],
+                          const uint8_t pubkey[SHRINCS_PUBKEY_SIZE],
+                          uint8_t sf_shape,
+                          uint8_t sf_depth,
+                          uint64_t state_ctr,
+                          const uint8_t *msg,
+                          size_t msg_len,
+                          shrincs_emit_cb_t emit_cb,
+                          void *emit_ctx,
+                          shrincs_tick_cb_t tick_cb,
+                          void *tick_ctx) {
+    shr_ctx_t c;
+    uint8_t head[SHR_SF_HEAD_SIZE_MAX];
+    uint32_t lengths[SHR_NW];
+    uint64_t leaf_index;
+    uint32_t leaf_depth;
+    int ret;
+
+    if (seed == NULL || pubkey == NULL || emit_cb == NULL || (msg == NULL && msg_len != 0)) {
+        return SHRINCS_ERR_INVALID_ARGUMENT;
+    }
+    ret = fxmss_check_structure(sf_shape, sf_depth);
+    if (ret != SHRINCS_OK) {
+        return ret;
+    }
+    if (!fxmss_leaf_select(sf_shape, sf_depth, state_ctr, &leaf_depth, &leaf_index)) {
+        return SHRINCS_ERR_NO_LEAF;
+    }
+    // pk_seed is public: comparing it leaks nothing.
+    if (memcmp(seed + 2 * SHR_N, pubkey, SHR_N) != 0) {
+        return SHRINCS_ERR_KEY_MISMATCH;
+    }
+
+    ctx_init(&c, seed, tick_cb, tick_ctx);
+    c.emit = emit_cb;
+    c.emit_ctx = emit_ctx;
+    c.fx_balanced = sf_shape == SHRINCS_SHAPE_BALANCED;
+    c.fx_depth = sf_depth;
+    c.adrs_height = (uint8_t) (SHR_FXMSS_HEIGHT - leaf_depth);
+    c.adrs_index = leaf_index;
+
+    ret = sf_sign_message(&c, seed + SHR_N, pubkey, msg, msg_len, leaf_depth, head, lengths);
+    if (ret == SHRINCS_OK) {
+        ret = fxmss_sign(&c, pubkey + 2 * SHR_N, leaf_depth, leaf_index, head, lengths);
+    }
+
+    // The context held secrets derived from sk_seed. The head and the chain lengths are part
+    // of the signature, or follow from it.
     wipe(&c, sizeof(c));
     return ret;
 }

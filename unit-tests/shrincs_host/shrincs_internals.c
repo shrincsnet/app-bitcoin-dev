@@ -9,11 +9,23 @@
 
     sha256 <chunk> <data>                          SHA-256 of data, absorbed chunk bytes at a time
     digest <seed> <pubkey> <msg>                   randomizer R (16 bytes) || H_msg_sl digest (32)
+    sf_digest <seed> <pubkey> <height> <index> <msg>            R of PRF_msg_sf || H_msg_sf digest
     wots_tw_pk <seed> <layer> <tree> <keypair>     wots_tw_pubkey_gen
     wots_c_pk <seed> <height> <index> <bal> <dep>  wots_c_pubkey_gen
+    wots_c_grind <seed> <height> <index> <digest>  wots_c_grind_to_constant_sum: counter (2 bytes)
+                                                   || the hash that gives the chain lengths (16),
+                                                   or nothing if no counter does
     xmss_node <seed> <layer> <tree> <index> <height>            xmss_node
     fors_node <seed> <tree> <keypair> <index> <height>          fors_node (layer 0)
     fxmss_root <seed> <balanced> <depth>           fxmss_node of the root
+    fxmss_sibling <seed> <balanced> <depth> <leaf_depth> <leaf_index> <level>
+                                                   fxmss_node of a node of an authentication path
+    sf_leaf <shape> <depth> <state_ctr>            shrincs_stateful_signature_size (4 bytes)
+                                                   || 0, 1 or 2: the structure is valid, invalid,
+                                                   or valid but not supported
+                                                   || shrincs_sf_leaf_select (unless the structure
+                                                   is invalid): 1 || height || index (8 bytes),
+                                                   or ten zero bytes if there is no leaf
 
   Byte strings are in hex, an empty one is written "-"; numbers are in decimal.
 */
@@ -137,6 +149,37 @@ int main(void) {
             message_digest(&c,
                            seed + SHR_N,
                            pubkey,
+                           NULL,
+                           len == 0 ? NULL : data,
+                           (size_t) len,
+                           randomizer,
+                           digest);
+            print_hex(randomizer, sizeof(randomizer));
+            print_hex(digest, sizeof(digest));
+        } else if (strcmp(args[0], "sf_digest") == 0 && nargs == 6) {
+            uint8_t pubkey[SHRINCS_PUBKEY_SIZE];
+            uint8_t randomizer[SHR_N];
+            uint8_t digest[32];
+            uint8_t leaf[SHR_LEAF_SIZE];
+            const uint64_t index = strtoull(args[4], NULL, 10);
+            long len;
+
+            get_seed(args[1], seed);
+            if (hex_decode(args[2], pubkey, sizeof(pubkey)) != SHRINCS_PUBKEY_SIZE) {
+                fail("bad pubkey");
+            }
+            len = hex_decode(args[5], data, sizeof(data));
+            if (len < 0) {
+                fail("bad msg");
+            }
+            leaf[0] = (uint8_t) strtoul(args[3], NULL, 10);
+            put_be32(leaf + 1, (uint32_t) (index >> 32));
+            put_be32(leaf + 5, (uint32_t) index);
+            ctx_init(&c, seed, NULL, NULL);
+            message_digest(&c,
+                           seed + SHR_N,
+                           pubkey,
+                           leaf,
                            len == 0 ? NULL : data,
                            (size_t) len,
                            randomizer,
@@ -161,6 +204,22 @@ int main(void) {
                       strtoull(args[3], NULL, 10),
                       node);
             print_node(node);
+        } else if (strcmp(args[0], "wots_c_grind") == 0 && nargs == 5) {
+            uint8_t digest[32];
+            int32_t counter;
+
+            get_seed(args[1], seed);
+            if (hex_decode(args[4], digest, sizeof(digest)) != (long) sizeof(digest)) {
+                fail("bad digest");
+            }
+            ctx_init(&c, seed, NULL, NULL);
+            c.adrs_height = (uint8_t) strtoul(args[2], NULL, 10);
+            c.adrs_index = strtoull(args[3], NULL, 10);
+            counter = wots_c_grind(&c, digest, node);
+            if (counter >= 0) {
+                printf("%04x", (unsigned) counter);
+                print_node(node);
+            }
         } else if (strcmp(args[0], "xmss_node") == 0 && nargs == 6) {
             const uint32_t height = (uint32_t) strtoul(args[5], NULL, 10);
 
@@ -207,9 +266,42 @@ int main(void) {
                          stack,
                          node);
             } else {
-                uxmss_root(&c, node);
+                uxmss_node(&c, 0, node);
             }
             print_node(node);
+        } else if (strcmp(args[0], "fxmss_sibling") == 0 && nargs == 7) {
+            get_seed(args[1], seed);
+            ctx_init(&c, seed, NULL, NULL);
+            c.fx_balanced = (uint8_t) strtoul(args[2], NULL, 10);
+            c.fx_depth = (uint8_t) strtoul(args[3], NULL, 10);
+            fxmss_sibling(&c,
+                          (uint32_t) strtoul(args[4], NULL, 10),
+                          strtoull(args[5], NULL, 10),
+                          (uint32_t) strtoul(args[6], NULL, 10),
+                          stack,
+                          node);
+            print_node(node);
+        } else if (strcmp(args[0], "sf_leaf") == 0 && nargs == 4) {
+            const uint8_t shape = (uint8_t) strtoul(args[1], NULL, 10);
+            const uint8_t depth = (uint8_t) strtoul(args[2], NULL, 10);
+            const uint64_t state_ctr = strtoull(args[3], NULL, 10);
+            const int status = fxmss_check_structure(shape, depth);
+            uint8_t out[4 + 1 + 1 + 1 + 8] = {0};
+            uint32_t leaf_depth = 0;
+            uint64_t leaf_index = 0;
+
+            put_be32(out, (uint32_t) shrincs_stateful_signature_size(shape, depth, state_ctr));
+            out[4] = (uint8_t) -status;
+            // The leaf is selected for the structures that this build does not support too:
+            // only the public functions refuse them.
+            if (status != SHRINCS_ERR_INVALID_STRUCTURE &&
+                fxmss_leaf_select(shape, depth, state_ctr, &leaf_depth, &leaf_index)) {
+                out[5] = 1;
+                out[6] = (uint8_t) (SHR_FXMSS_HEIGHT - leaf_depth);
+                put_be32(out + 7, (uint32_t) (leaf_index >> 32));
+                put_be32(out + 11, (uint32_t) leaf_index);
+            }
+            print_hex(out, sizeof(out));
         } else {
             fail("unknown command");
         }

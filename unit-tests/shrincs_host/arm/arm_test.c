@@ -4,9 +4,9 @@
 
   For each test case of vectors.h (generated from the reference implementation), it checks
   that key generation gives the reference's public key and that signing emits the reference's
-  signature, byte for byte and in order, and it measures the stack that each of the two
-  functions used, by filling the stack with a pattern before the call and looking for the
-  lowest byte that was overwritten.
+  signature, byte for byte and in order, stateless and then, for some keys and counters,
+  stateful, and it measures the stack that each of the three functions used, by filling the
+  stack with a pattern before the call and looking for the lowest byte that was overwritten.
 
   It checks that the module's copy of sk_seed, which is on the stack during a call (the tick
   callback looks for it, which shows that the search works), is not there after the call.
@@ -228,6 +228,7 @@ static __attribute__((noinline)) bool secret_in(const uint8_t *low, const uint8_
 
 typedef struct {
     const uint8_t *expected;
+    size_t expected_len;
     size_t offset;
     uint32_t calls;
     bool mismatch;
@@ -237,8 +238,7 @@ static int emit_cb(void *ctx, const uint8_t *data, size_t len) {
     sink_t *s = (sink_t *) ctx;
 
     s->calls++;
-    if (len > SHRINCS_SL_SIGNATURE_SIZE - s->offset ||
-        memcmp(data, s->expected + s->offset, len) != 0) {
+    if (len > s->expected_len - s->offset || memcmp(data, s->expected + s->offset, len) != 0) {
         s->mismatch = true;
         return 0;
     }
@@ -256,8 +256,10 @@ static void tick_cb(void *ctx) {
     }
 }
 
+// state_ctr is negative for what has no counter.
 static void report(const char *what,
                    unsigned i,
+                   int32_t state_ctr,
                    bool pass,
                    int rc,
                    uint32_t stack,
@@ -268,6 +270,10 @@ static void report(const char *what,
     put_number(i);
     put(" ");
     put(what);
+    if (state_ctr >= 0) {
+        put(" ctr=");
+        put_number((uint32_t) state_ctr);
+    }
     put(pass ? ": PASS" : ": FAIL");
     put(" rc=");
     if (rc < 0) {
@@ -303,9 +309,9 @@ int main(void) {
         return 1;
     }
 
-    // The two functions are called through pointers the compiler cannot see through, so that
-    // they keep a frame of their own below this one even if the whole program is optimized
-    // at link time, as the app is: the stack measured is then that of the function.
+    // The three functions are called through pointers the compiler cannot see through, so
+    // that they keep a frame of their own below this one even if the whole program is
+    // optimized at link time, as the app is: the stack measured is then that of the function.
     int (*volatile keygen)(const uint8_t *, uint8_t, uint8_t, uint8_t *, shrincs_tick_cb_t, void *) =
         shrincs_keygen_pubkey;
     int (*volatile sign)(const uint8_t *,
@@ -316,10 +322,21 @@ int main(void) {
                          void *,
                          shrincs_tick_cb_t,
                          void *) = shrincs_sign_stateless;
+    int (*volatile sign_stateful)(const uint8_t *,
+                                  const uint8_t *,
+                                  uint8_t,
+                                  uint8_t,
+                                  uint64_t,
+                                  const uint8_t *,
+                                  size_t,
+                                  shrincs_emit_cb_t,
+                                  void *,
+                                  shrincs_tick_cb_t,
+                                  void *) = shrincs_sign_stateful;
 
     for (unsigned i = 0; i < CASE_COUNT; i++) {
         uint8_t pubkey[SHRINCS_PUBKEY_SIZE];
-        sink_t sink = {cases[i].sig, 0, 0, false};
+        sink_t sink = {cases[i].sig, SHRINCS_SL_SIGNATURE_SIZE, 0, 0, false};
         uint32_t ticks = 0;
         const uint8_t *sp;
         uint32_t used;
@@ -340,7 +357,7 @@ int main(void) {
         left = secret_in(__stack_bottom, __stack_top);
         pass = rc == 0 && memcmp(pubkey, cases[i].pubkey, sizeof(pubkey)) == 0;
         pass = pass && secret_seen && !left;
-        report("keygen", i, pass, rc, used, ticks, timer, left);
+        report("keygen", i, -1, pass, rc, used, ticks, timer, left);
         all = all && pass;
 
         ticks = 0;
@@ -362,7 +379,49 @@ int main(void) {
         left = secret_in(__stack_bottom, __stack_top);
         pass = rc == 0 && !sink.mismatch && sink.offset == SHRINCS_SL_SIGNATURE_SIZE;
         pass = pass && secret_seen && !left;
-        report("sign", i, pass, rc, used, ticks, timer, left);
+        report("sign", i, -1, pass, rc, used, ticks, timer, left);
+        all = all && pass;
+    }
+
+    for (unsigned i = 0; i < SF_CASE_COUNT; i++) {
+        const unsigned key = sf_cases[i].key;
+        sink_t sink = {sf_cases[i].sig, sf_cases[i].sig_len, 0, 0, false};
+        uint32_t ticks = 0;
+        const uint8_t *sp;
+        uint32_t used;
+        uint64_t timer;
+        bool left;
+        bool pass;
+        int rc;
+
+        secret_set(cases[key].seed);
+        stack_paint();
+        sp = stack_pointer();
+        secret_looked = false;
+        secret_seen = false;
+        timer_start();
+        rc = sign_stateful(cases[key].seed,
+                           cases[key].pubkey,
+                           cases[key].shape,
+                           cases[key].depth,
+                           sf_cases[i].state_ctr,
+                           cases[key].msg,
+                           cases[key].msg_len,
+                           emit_cb,
+                           &sink,
+                           tick_cb,
+                           &ticks);
+        timer = timer_ticks();
+        used = stack_used(sp);
+        left = secret_in(__stack_bottom, __stack_top);
+        // Where there is no signature, the reference has none either: nothing is emitted, and
+        // nothing is computed, so that the tick callback never gets to look for the secret.
+        pass = rc == sf_cases[i].rc && !sink.mismatch && sink.offset == sf_cases[i].sig_len;
+        pass = pass && sf_cases[i].sig_len == shrincs_stateful_signature_size(cases[key].shape,
+                                                                              cases[key].depth,
+                                                                              sf_cases[i].state_ctr);
+        pass = pass && (secret_seen || rc != 0) && !left;
+        report("sign_stateful", key, sf_cases[i].state_ctr, pass, rc, used, ticks, timer, left);
         all = all && pass;
     }
 

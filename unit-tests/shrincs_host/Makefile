@@ -1,7 +1,7 @@
 # Host tests of src/shrincs against the reference implementation of SHRINCS.
 #
 #   make            build the two host test programs into build/
-#   make test       build, then run the whole comparison with the reference (a few minutes)
+#   make test       build, then run the whole comparison with the reference (five minutes)
 #   make quick      build, then run a reduced comparison (half a minute)
 #   make sanitize   the reduced comparison, with the module built with ASan and UBSan
 #   make warnings   compile the module alone with every available compiler, host and ARM
