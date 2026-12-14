@@ -2026,7 +2026,16 @@ int is_policy_sane(dispatcher_context_t *dispatcher_context,
     if (policy->type == TOKEN_MR) {
         // Pay-to-Merkle-Root policies have no derivations that could collide, and the same key
         // can be in several leaves (for instance, a P-521 key alone and in a hybrid key).
-        return MR_PROTOTYPE_ENABLED ? 0 : -1;
+        if (!MR_PROTOTYPE_ENABLED) {
+            return -1;
+        }
+        // A depth-0 P2MR script tree (single leaf) of version 0xc2 or 0xc4 skips script execution
+        // in consensus (anyone-can-spend) and is rejected by mempool policy and rust-miniscript.
+        const policy_node_mr_t *mr = (const policy_node_mr_t *) policy;
+        if (mr->tree == NULL || mr->tree->is_leaf) {
+            return WITH_ERROR(-1, "Single-leaf mr() tree is spendable by anyone");
+        }
+        return 0;
     }
 
     if (policy->type == TOKEN_WSH) {

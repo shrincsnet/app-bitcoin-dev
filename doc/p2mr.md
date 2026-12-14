@@ -26,8 +26,9 @@ secp256k1 public key (32 bytes).
 
 ## Wallet policies
 
-The descriptor template is `mr(TREE)`, in a version 2 wallet policy. `TREE` is a leaf or
-`{TREE,TREE}`, at most 8 levels deep; a leaf is one of
+The descriptor template is `mr({TREE,TREE})`, in a version 2 wallet policy. Each child `TREE`
+is a leaf or `{TREE,TREE}`, at most 8 levels deep (a root single-leaf depth-0 tree is rejected
+because depth-0 `0xc2`/`0xc4` P2MR outputs are consensus anyone-can-spend); a leaf is one of
 
     pk_mr(KEY)                     <KEY> OP_CHECKSIG
     multi_mr(k,KEY_1,...,KEY_n)    <KEY_1> OP_CHECKSIG <KEY_2> OP_CHECKSIGADD ... <KEY_n> OP_CHECKSIGADD <k> OP_NUMEQUAL
@@ -68,9 +69,9 @@ same account, in this order (and no keys that the template does not use):
     mr({pk_mr(PQC_KEY),pk_mr(KEY)})
 
 where `PQC_KEY` is a key of the PQC leaf version, and `KEY` is a key of the ECC leaf version, or
-`PQC_KEY` again. Any other policy must be registered; the device registers any policy that has a
-key it can sign with. It does not judge the tree (a single leaf, no PQC leaf, ...): what can be
-spent, and when, is for consensus to say.
+`PQC_KEY` again. Any other multi-leaf policy must be registered; the device rejects single-leaf (depth-0)
+trees as consensus anyone-can-spend, and otherwise registers any policy that has a key it can
+sign with.
 
 ## GET_MR_PUBKEY (INS 0x06)
 

@@ -2339,6 +2339,9 @@ static int parse_mr(buffer_t *in_buf, buffer_t *out_buf) {
     if (0 > parse_mr_tree(in_buf, out_buf, 0)) {
         return WITH_ERROR(-1, "Failed to parse TREE expression");
     }
+    if (node->tree->is_leaf) {
+        return WITH_ERROR(-1, "Single-leaf mr() tree is spendable by anyone");
+    }
 
     if (!consume_character(in_buf, ')')) {
         return WITH_ERROR(-1, "Expected ')'");

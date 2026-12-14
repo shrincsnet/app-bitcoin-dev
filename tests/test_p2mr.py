@@ -339,19 +339,21 @@ def test_register_and_sign_multi_mr(navigator: Navigator, firmware: Firmware, mr
     assert len(stack[-1]) == 1 + 2 * 32
 
 
-def test_register_and_sign_single_leaf(navigator: Navigator, firmware: Firmware, mr_client: RaggerClient,
-                                       test_name: str, keys: ref.DeviceKeys, speculos_globals: SpeculosGlobals):
-    # The device does not judge the script tree: it also signs for a tree with a single leaf,
-    # whose control block has no hashes.
+def test_register_rejects_single_leaf(client: RaggerClient, keys: ref.DeviceKeys,
+                                      speculos_globals: SpeculosGlobals):
+    # A single-leaf P2MR tree (depth 0) is consensus anyone-can-spend and must be rejected.
     fpr = speculos_globals.master_key_fingerprint
-    wallet = WalletPolicy("P2MR single leaf", "mr(pk_mr(p521(@0)))", [keys.key_info(fpr, P521)])
-    policy = mr.MrPolicy(wallet.descriptor_template, wallet.keys_info)
-    assert policy.leaves()[0].control_block == bytes([mr.LEAF_VERSION_ECC | 1])
-
-    wallet_hmac = register(mr_client, navigator, firmware, test_name, speculos_globals, wallet)
-
-    psbt = ref.make_psbt(policy, [100_000], [(EXTERNAL_SCRIPT, 99_000)])
-    sign_and_verify(mr_client, navigator, firmware, test_name, wallet, wallet_hmac, psbt, [(0, 0, 0)])
+    for template, key_infos in [
+        ("mr(pk_mr(p521(@0)))", [keys.key_info(fpr, P521)]),
+        ("mr(pk_mr(shrincs(@0)))", [keys.key_info(fpr, SHRINCS)]),
+        ("mr(pk_mr(hybrid(@0,@1)))", [keys.key_info(fpr, SHRINCS), keys.key_info(fpr, P521)]),
+    ]:
+        with pytest.raises(ValueError):
+            mr.MrPolicy(template, key_infos)
+        wallet = WalletPolicy("P2MR single leaf", template, key_infos)
+        with pytest.raises(ExceptionRAPDU) as e:
+            client.register_wallet(wallet)
+        assert DeviceException.exc.get(e.value.status) == IncorrectDataError
 
 
 def test_register_wallet_no_internal_key(client: RaggerClient, keys: ref.DeviceKeys,
