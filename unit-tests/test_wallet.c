@@ -455,13 +455,9 @@ static void test_parse_policy_mr(void **state) {
     assert_int_equal(leaf->keys[0].key_index_secp256k1, 2);
     assert_int_equal(mr_leaf_version(leaf), MR_LEAF_VERSION_ECC);
 
-    // A single leaf; the signer does not judge the tree
+    // A single-leaf P2MR tree (depth 0) is consensus anyone-can-spend and must be rejected
     res = parse_policy("mr(pk_mr(hybrid(@0,@1)))", out, sizeof(out));
-    assert_true(res >= 0);
-    root = (policy_node_mr_t *) out;
-    assert_int_equal(root->tree->is_leaf, true);
-    leaf = (policy_node_mr_leaf_t *) root->tree->script;
-    assert_int_equal(leaf->keys[0].schemes, MR_SCHEME_SHRINCS | MR_SCHEME_P521);
+    assert_true(res < 0);
 
     // multi_mr, and a deeper tree
     res = parse_policy(

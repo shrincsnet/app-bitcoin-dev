@@ -336,6 +336,8 @@ def parse_descriptor_template(descriptor_template: str) -> MrTree:
     parser.expect(")")
     if parser.pos != len(descriptor_template):
         raise ValueError("Unexpected characters after the descriptor template")
+    if isinstance(tree, MrLeaf):
+        raise ValueError("A single-leaf mr() tree is spendable by anyone: use two leaves or more")
     return tree
 
 
